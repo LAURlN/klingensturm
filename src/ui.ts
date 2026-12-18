@@ -1,0 +1,676 @@
+import * as THREE from 'three';
+import type { Rarity, Upgrade } from './upgrades';
+import { weaponById, type WeaponDef } from './weapons';
+import { formatTime } from './math';
+
+type DmgKind = 'normal' | 'crit' | 'heal' | 'arrow' | 'player' | 'dot';
+
+interface DmgText {
+  el: HTMLDivElement;
+  active: boolean;
+  pos: THREE.Vector3;
+  life: number;
+  maxLife: number;
+  vy: number;
+  offsetX: number;
+  scale: number;
+}
+
+const RARITY_LABEL: Record<Rarity, string> = { common: 'Gewöhnlich', rare: 'Selten', epic: 'Episch' };
+
+export class UI {
+  onStart: (() => void) | null = null;
+  onResume: (() => void) | null = null;
+  onRestart: (() => void) | null = null;
+
+  readonly hud: HTMLDivElement;
+  private root: HTMLDivElement;
+
+  private hpFill!: HTMLDivElement;
+  private hpTxt!: HTMLDivElement;
+  private xpFill!: HTMLDivElement;
+  private levelNum!: HTMLDivElement;
+  private waveTxt!: HTMLDivElement;
+  private enemyTxt!: HTMLDivElement;
+  private timerTxt!: HTMLDivElement;
+  private killsTxt!: HTMLDivElement;
+  private timeTxt!: HTMLDivElement;
+  private crosshair!: HTMLDivElement;
+  private swordMeter!: HTMLDivElement;
+  private bowMeter!: HTMLDivElement;
+  private dashKey!: HTMLDivElement;
+  private announceEl!: HTMLDivElement;
+  private bossWrap!: HTMLDivElement;
+  private bossName!: HTMLDivElement;
+  private bossFill!: HTMLDivElement;
+  private bossHpTxt!: HTMLDivElement;
+  private hitflash!: HTMLDivElement;
+  private lowhp!: HTMLDivElement;
+  private dmgLayer!: HTMLDivElement;
+
+  private startScreen!: HTMLDivElement;
+  private pauseScreen!: HTMLDivElement;
+  private levelupScreen!: HTMLDivElement;
+  private deadScreen!: HTMLDivElement;
+  private luLevel!: HTMLSpanElement;
+  private luCards!: HTMLDivElement;
+  private deadStats!: HTMLDivElement;
+
+  private hotbar!: HTMLDivElement;
+  private toast!: HTMLDivElement;
+  private toastTimer = 0;
+  private lastWeapons = '';
+  private abMeleeName!: HTMLDivElement;
+  private abMeleeDesc!: HTMLDivElement;
+  private abRangedName!: HTMLDivElement;
+  private abRangedDesc!: HTMLDivElement;
+  private weaponScreen!: HTMLDivElement;
+  private wpSub!: HTMLDivElement;
+  private wpCards!: HTMLDivElement;
+  private wpReplace!: HTMLDivElement;
+  private wpSlots!: HTMLDivElement;
+  private wpData: WeaponDef[] = [];
+  private wpInv: WeaponDef[] = [];
+  private wpChosen: WeaponDef | null = null;
+  private wpHandler: ((d: WeaponDef | null, replace: number) => void) | null = null;
+
+  private cards: Upgrade[] = [];
+  private pickHandler: ((u: Upgrade) => void) | null = null;
+
+  private dmgPool: DmgText[] = [];
+  private dmgCursor = 0;
+  private hitmarkTimer = 0;
+  private announceTimer = 0;
+  private camVec = new THREE.Vector3();
+
+  private lastHp = -1;
+  private lastHpMax = -1;
+  private lastXp = -1;
+  private lastXpNext = -1;
+  private lastLevel = -1;
+  private lastWave = -1;
+  private lastEnemies = -1;
+  private lastTimer = '';
+  private lastKills = -1;
+  private lastTime = '';
+  private lastBossFrac = -1;
+
+  constructor() {
+    this.root = document.createElement('div');
+    this.root.id = 'ui-root';
+    document.body.appendChild(this.root);
+    this.root.innerHTML = `
+      <div class="vignette"></div>
+      <div class="lowhp"></div>
+      <div class="hitflash"></div>
+      <div class="dmg-layer"></div>
+
+      <div class="hud">
+        <div class="top-left panel">
+          <div class="level-badge"><span class="num" id="hud-level">1</span><span class="lbl">STUFE</span></div>
+          <div class="bars">
+            <div class="bar-label"><span>Leben</span><span id="hud-hp-txt">120 / 120</span></div>
+            <div class="bar hp"><div class="fill" id="hud-hp"></div></div>
+            <div class="bar-label"><span>Erfahrung</span><span id="hud-xp-txt">0 / 22</span></div>
+            <div class="bar xp"><div class="fill" id="hud-xp"></div></div>
+          </div>
+        </div>
+
+        <div class="top-center">
+          <div class="wave-pill">
+            <span class="wave" id="hud-wave">Welle 1</span>
+            <span class="sep"></span>
+            <span class="enemies" id="hud-enemies">Gegner: <b>0</b></span>
+            <span class="timer" id="hud-timer">0:00</span>
+          </div>
+          <div class="boss-wrap panel" id="boss-wrap">
+            <div class="boss-top"><span class="boss-name" id="boss-name"></span><span class="boss-hp-txt" id="boss-hp-txt"></span></div>
+            <div class="boss-bar"><div class="fill" id="boss-fill"></div></div>
+          </div>
+        </div>
+
+        <div class="top-right panel">
+          <div class="stat-row"><span>Kills</span><b class="gold" id="hud-kills">0</b></div>
+          <div class="stat-row"><span>Zeit</span><b id="hud-time">0:00</b></div>
+        </div>
+
+        <div class="hints">
+          <div><b>WASD</b> Bewegen &nbsp;·&nbsp; <b>Shift</b> Sprint</div>
+          <div><b>LMB</b> Nahkampf &nbsp;·&nbsp; <b>RMB</b> Fernkampf &nbsp;·&nbsp; halten = Spezial</div>
+          <div><b>1–0</b> Waffe wechseln</div>
+          <div><b>Esc</b> Pause &nbsp;·&nbsp; <b>M</b> Ton</div>
+        </div>
+
+        <div class="weapon-toast" id="weapon-toast"></div>
+        <div class="hotbar" id="hotbar"></div>
+        <div class="bottom-bar">
+          <div class="ability">
+            <div class="key" id="key-sword">LMB</div>
+            <div class="info"><div class="name" id="ab-melee-name">Klinge</div><div class="desc" id="ab-melee-desc">Klick / Halten · Wirbel</div></div>
+            <div class="meter" id="meter-sword"></div>
+          </div>
+          <div class="ability">
+            <div class="key" id="key-dash">SHIFT</div>
+            <div class="info"><div class="name">Sprint</div><div class="desc">Ausweichen · unverwundbar</div></div>
+          </div>
+          <div class="ability bow">
+            <div class="key">RMB</div>
+            <div class="info"><div class="name" id="ab-ranged-name">Bogen</div><div class="desc" id="ab-ranged-desc">Klick / Halten · Aufladen</div></div>
+            <div class="meter" id="meter-bow"></div>
+          </div>
+        </div>
+
+        <div class="crosshair" id="crosshair">
+          <div class="ring"></div>
+          <div class="tick t"></div><div class="tick b"></div><div class="tick l"></div><div class="tick r"></div>
+          <div class="dot"></div>
+          <div class="hitmark"></div>
+        </div>
+
+        <div class="announce" id="announce"><div class="big"></div><div class="small"></div></div>
+      </div>
+
+      <div class="screen" id="screen-start">
+        <h1 class="title">Klingensturm</h1>
+        <p class="subtitle">Horden des Zwielichts</p>
+        <div class="ornament"><span>3D Horden-Survivor</span></div>
+        <button class="btn" id="btn-play">Spiel starten</button>
+        <div class="controls">
+          <div class="ctrl"><span class="keys"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span><span class="what">Bewegen</span></div>
+          <div class="ctrl"><span class="keys"><kbd>Maus</kbd></span><span class="what">Umsehen &amp; Zielen</span></div>
+          <div class="ctrl"><span class="keys"><kbd>Linksklick</kbd></span><span class="what">Nahkampfwaffe<br>Halten: Spezialangriff</span></div>
+          <div class="ctrl"><span class="keys"><kbd>Rechtsklick</kbd></span><span class="what">Fernkampfwaffe<br>Halten: aufladen</span></div>
+          <div class="ctrl"><span class="keys"><kbd>Shift</kbd><kbd>Leertaste</kbd></span><span class="what">Sprint mit Unverwundbarkeit</span></div>
+          <div class="ctrl"><span class="keys"><kbd>1</kbd><kbd>…</kbd><kbd>0</kbd></span><span class="what">Waffe wechseln</span></div>
+          <div class="ctrl"><span class="keys"><kbd>Esc</kbd></span><span class="what">Pause</span></div>
+        </div>
+        <div class="footnote">Überlebe endlose Wellen · Sammle Erfahrung · Wähle Upgrades<br>Alle 3 Wellen eine neue Waffe · Alle 5 Wellen wartet ein Boss</div>
+      </div>
+
+      <div class="screen hidden" id="screen-pause">
+        <div class="subtitle">Pausiert</div>
+        <h1 class="title" style="font-size: clamp(38px, 5vw, 64px); margin-top: 14px">Klingensturm</h1>
+        <div class="ornament"><span>Die Horde wartet</span></div>
+        <button class="btn" id="btn-resume">Weiterspielen</button>
+        <div class="pause-note">Klicke, um die Maus wieder zu sperren</div>
+      </div>
+
+      <div class="screen hidden" id="screen-levelup">
+        <h1 class="levelup-title">Stufe <span id="lu-level">2</span></h1>
+        <div class="levelup-sub">Wähle deine Verbesserung</div>
+        <div class="cards" id="lu-cards"></div>
+      </div>
+
+      <div class="screen hidden" id="screen-weapon">
+        <h1 class="levelup-title weapon-title">Neue Waffe</h1>
+        <div class="levelup-sub" id="wp-sub">Wähle eine Waffe</div>
+        <div class="cards weapon-cards" id="wp-cards"></div>
+        <div class="wp-replace hidden" id="wp-replace">
+          <div class="wp-replace-title">Inventar voll – welche Waffe soll ersetzt werden?</div>
+          <div class="wp-slots" id="wp-slots"></div>
+          <button class="btn ghost" id="wp-back">Zurück</button>
+        </div>
+        <button class="btn ghost wp-skip" id="wp-skip">Überspringen</button>
+      </div>
+
+      <div class="screen hidden" id="screen-dead">
+        <h1 class="dead-title">Du bist gefallen</h1>
+        <div class="dead-sub">Die Horde hat gesiegt – noch</div>
+        <div class="result-grid" id="dead-stats"></div>
+        <button class="btn" id="btn-restart">Nochmal versuchen</button>
+      </div>
+    `;
+
+    const $ = <T extends HTMLElement>(id: string): T => this.root.querySelector(`#${id}`) as T;
+
+    this.hud = this.root.querySelector('.hud') as HTMLDivElement;
+    this.hpFill = $('hud-hp');
+    this.hpTxt = $('hud-hp-txt');
+    this.xpFill = $('hud-xp');
+    this.levelNum = $('hud-level');
+    this.waveTxt = $('hud-wave');
+    this.enemyTxt = $('hud-enemies');
+    this.timerTxt = $('hud-timer');
+    this.killsTxt = $('hud-kills');
+    this.timeTxt = $('hud-time');
+    this.crosshair = $('crosshair');
+    this.swordMeter = $('meter-sword');
+    this.bowMeter = $('meter-bow');
+    this.dashKey = $('key-dash');
+    this.announceEl = $('announce');
+    this.bossWrap = $('boss-wrap');
+    this.bossName = $('boss-name');
+    this.bossFill = $('boss-fill');
+    this.bossHpTxt = $('boss-hp-txt');
+    this.hitflash = this.root.querySelector('.hitflash') as HTMLDivElement;
+    this.lowhp = this.root.querySelector('.lowhp') as HTMLDivElement;
+    this.dmgLayer = this.root.querySelector('.dmg-layer') as HTMLDivElement;
+
+    this.startScreen = $('screen-start');
+    this.pauseScreen = $('screen-pause');
+    this.levelupScreen = $('screen-levelup');
+    this.deadScreen = $('screen-dead');
+    this.luLevel = $('lu-level');
+    this.luCards = $('lu-cards');
+    this.deadStats = $('dead-stats');
+    this.hotbar = $('hotbar');
+    this.toast = $('weapon-toast');
+    this.abMeleeName = $('ab-melee-name');
+    this.abMeleeDesc = $('ab-melee-desc');
+    this.abRangedName = $('ab-ranged-name');
+    this.abRangedDesc = $('ab-ranged-desc');
+    this.weaponScreen = $('screen-weapon');
+    this.wpSub = $('wp-sub');
+    this.wpCards = $('wp-cards');
+    this.wpReplace = $('wp-replace');
+    this.wpSlots = $('wp-slots');
+    $('wp-back').addEventListener('click', () => this.showWpCards());
+    $('wp-skip').addEventListener('click', () => this.finishWp(null, -1));
+
+    $('btn-play').addEventListener('click', () => this.onStart?.());
+    // Klick irgendwo auf den Pause-Bildschirm setzt das Spiel fort
+    this.pauseScreen.addEventListener('click', () => this.onResume?.());
+    $('btn-restart').addEventListener('click', () => this.onRestart?.());
+
+    // Damage-Text-Pool
+    for (let i = 0; i < 56; i++) {
+      const el = document.createElement('div');
+      el.className = 'dmg';
+      el.style.display = 'none';
+      this.dmgLayer.appendChild(el);
+      this.dmgPool.push({
+        el,
+        active: false,
+        pos: new THREE.Vector3(),
+        life: 0,
+        maxLife: 1,
+        vy: 1.6,
+        offsetX: 0,
+        scale: 1,
+      });
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (!this.weaponScreen.classList.contains('hidden')) {
+        const m = /^(?:Digit|Numpad)(\d)$/.exec(e.code);
+        const replacing = !this.wpReplace.classList.contains('hidden');
+        if (replacing && (e.code === 'Escape' || e.code === 'Backspace')) this.showWpCards();
+        if (!m) return;
+        const n = m[1] === '0' ? 9 : Number(m[1]) - 1;
+        if (replacing) this.pickReplace(n);
+        else if (n < this.wpData.length) this.chooseWeapon(this.wpData[n]);
+        return;
+      }
+      if (this.levelupScreen.classList.contains('hidden')) return;
+      let idx = -1;
+      if (e.code === 'Digit1' || e.code === 'Numpad1') idx = 0;
+      else if (e.code === 'Digit2' || e.code === 'Numpad2') idx = 1;
+      else if (e.code === 'Digit3' || e.code === 'Numpad3') idx = 2;
+      if (idx >= 0 && this.cards[idx]) {
+        const u = this.cards[idx];
+        const handler = this.pickHandler;
+        this.pickHandler = null;
+        handler?.(u);
+      }
+    });
+  }
+
+  // ------------------------------------------------------------- Screens
+  showHud(visible: boolean): void {
+    this.hud.classList.toggle('visible', visible);
+  }
+
+  hideStart(): void {
+    this.startScreen.classList.add('hidden');
+  }
+
+  showPause(visible: boolean): void {
+    this.pauseScreen.classList.toggle('hidden', !visible);
+  }
+
+  showGameOver(level: number, wave: number, kills: number, time: number): void {
+    this.deadStats.innerHTML = `
+      <div class="result"><div class="v">${wave}</div><div class="k">Welle</div></div>
+      <div class="result"><div class="v">${kills}</div><div class="k">Kills</div></div>
+      <div class="result"><div class="v">${level}</div><div class="k">Stufe</div></div>
+      <div class="result"><div class="v">${formatTime(time)}</div><div class="k">Zeit</div></div>
+    `;
+    this.deadScreen.classList.remove('hidden');
+  }
+
+  showLevelUp(level: number, cards: Upgrade[], currentStacks: Record<string, number>, onPick: (u: Upgrade) => void): void {
+    this.cards = cards;
+    this.pickHandler = onPick;
+    this.luLevel.textContent = String(level);
+    this.luCards.innerHTML = '';
+    cards.forEach((u, i) => {
+      const stacks = currentStacks[u.id] ?? 0;
+      const el = document.createElement('div');
+      el.className = `card ${u.rarity}`;
+      el.innerHTML = `
+        <div class="num">${i + 1}</div>
+        <div class="icon">${u.icon}</div>
+        <div class="name">${u.name}</div>
+        <div class="desc">${u.desc}</div>
+        <span class="tag">${RARITY_LABEL[u.rarity]} · ${stacks + 1} / ${u.max > 100 ? '∞' : u.max}</span>
+      `;
+      el.addEventListener('click', () => {
+        const handler = this.pickHandler;
+        this.pickHandler = null;
+        handler?.(u);
+      });
+      this.luCards.appendChild(el);
+    });
+    this.levelupScreen.classList.remove('hidden');
+  }
+
+  // ------------------------------------------------------- Waffenauswahl
+  showWeaponPick(
+    wave: number,
+    cards: WeaponDef[],
+    inventory: WeaponDef[],
+    meleeIdx: number,
+    rangedIdx: number,
+    onPick: (d: WeaponDef | null, replace: number) => void,
+  ): void {
+    this.wpData = cards;
+    this.wpInv = inventory;
+    this.wpHandler = onPick;
+    this.wpChosen = null;
+    this.wpSub.textContent = `Welle ${wave} überstanden – wähle eine neue Waffe`;
+    this.wpCards.innerHTML = '';
+    cards.forEach((w, i) => {
+      const el = document.createElement('div');
+      el.className = `card weapon-card ${w.rarity}`;
+      el.innerHTML = `
+        <div class="num">${i + 1}</div>
+        <div class="icon">${w.icon}</div>
+        <div class="name">${w.name}</div>
+        <div class="wcat ${w.cat}">${w.cat === 'melee' ? 'Nahkampf · Linksklick' : 'Fernkampf · Rechtsklick'}</div>
+        <div class="desc">${w.desc}</div>
+        <div class="special">${w.special}</div>
+        <div class="wstats">${weaponStats(w)}</div>
+        <span class="tag">${RARITY_LABEL[w.rarity]}</span>
+      `;
+      el.addEventListener('click', () => this.chooseWeapon(w));
+      this.wpCards.appendChild(el);
+    });
+    void meleeIdx;
+    void rangedIdx;
+    this.showWpCards();
+    this.weaponScreen.classList.remove('hidden');
+  }
+
+  private showWpCards(): void {
+    this.wpChosen = null;
+    this.wpCards.classList.remove('hidden');
+    this.wpReplace.classList.add('hidden');
+  }
+
+  private chooseWeapon(w: WeaponDef): void {
+    if (this.wpInv.length < 10) {
+      this.finishWp(w, -1);
+      return;
+    }
+    this.wpChosen = w;
+    this.wpSlots.innerHTML = '';
+    this.wpInv.forEach((old, i) => {
+      const sameCat = this.wpInv.filter((x) => x.cat === old.cat).length;
+      const allowed = old.cat === w.cat || sameCat > 1;
+      const el = document.createElement('div');
+      el.className = `wp-slot ${old.cat}${allowed ? '' : ' locked'}`;
+      el.innerHTML = `<span class="k">${i === 9 ? 0 : i + 1}</span><span class="i">${old.icon}</span><span class="n">${old.name}</span>`;
+      if (allowed) el.addEventListener('click', () => this.pickReplace(i));
+      else el.title = 'Letzte Waffe dieser Art – kann nicht ersetzt werden';
+      this.wpSlots.appendChild(el);
+    });
+    this.wpCards.classList.add('hidden');
+    this.wpReplace.classList.remove('hidden');
+  }
+
+  private pickReplace(i: number): void {
+    const w = this.wpChosen;
+    if (!w || i >= this.wpInv.length) return;
+    const old = this.wpInv[i];
+    const sameCat = this.wpInv.filter((x) => x.cat === old.cat).length;
+    if (old.cat !== w.cat && sameCat <= 1) return;
+    this.finishWp(w, i);
+  }
+
+  private finishWp(w: WeaponDef | null, replace: number): void {
+    const h = this.wpHandler;
+    this.wpHandler = null;
+    h?.(w, replace);
+  }
+
+  hideWeaponPick(): void {
+    this.weaponScreen.classList.add('hidden');
+    this.wpHandler = null;
+  }
+
+  // ---------------------------------------------------------- Waffenleiste
+  setWeapons(inv: string[], meleeIdx: number, rangedIdx: number): void {
+    const sig = `${inv.join(',')}|${meleeIdx}|${rangedIdx}`;
+    if (sig === this.lastWeapons) return;
+    this.lastWeapons = sig;
+    let html = '';
+    for (let i = 0; i < 10; i++) {
+      const key = i === 9 ? 0 : i + 1;
+      if (i < inv.length) {
+        const w = weaponById(inv[i]);
+        const active = i === meleeIdx || i === rangedIdx;
+        html += `<div class="slot ${w.cat}${active ? ' active' : ''}" title="${w.name}"><span class="k">${key}</span><span class="i">${w.icon}</span></div>`;
+      } else {
+        html += `<div class="slot empty"><span class="k">${key}</span></div>`;
+      }
+    }
+    this.hotbar.innerHTML = html;
+    if (meleeIdx >= 0 && meleeIdx < inv.length) {
+      const m = weaponById(inv[meleeIdx]);
+      this.abMeleeName.textContent = `${m.icon} ${m.name}`;
+      this.abMeleeDesc.textContent = m.special;
+    }
+    if (rangedIdx >= 0 && rangedIdx < inv.length) {
+      const r = weaponById(inv[rangedIdx]);
+      this.abRangedName.textContent = `${r.icon} ${r.name}`;
+      this.abRangedDesc.textContent = r.special;
+    }
+  }
+
+  weaponToast(w: WeaponDef, idx: number): void {
+    this.toast.innerHTML = `<span class="i">${w.icon}</span><span class="n">${w.name}</span><span class="c ${w.cat}">${idx === 9 ? 0 : idx + 1} · ${w.cat === 'melee' ? 'Nahkampf' : 'Fernkampf'}</span>`;
+    this.toast.classList.remove('show');
+    void this.toast.offsetWidth;
+    this.toast.classList.add('show');
+    if (this.toastTimer) window.clearTimeout(this.toastTimer);
+    this.toastTimer = window.setTimeout(() => this.toast.classList.remove('show'), 1400);
+  }
+
+  hideLevelUp(): void {
+    this.levelupScreen.classList.add('hidden');
+    this.pickHandler = null;
+  }
+
+  // ----------------------------------------------------------------- HUD
+  setHp(hp: number, max: number): void {
+    const h = Math.max(0, Math.ceil(hp));
+    const m = Math.round(max);
+    if (h === this.lastHp && m === this.lastHpMax) return;
+    this.lastHp = h;
+    this.lastHpMax = m;
+    this.hpFill.style.width = `${Math.max(0, Math.min(100, (hp / max) * 100))}%`;
+    this.hpTxt.textContent = `${h} / ${m}`;
+    const ratio = hp / max;
+    this.lowhp.style.opacity = String(ratio < 0.35 && hp > 0 ? (0.35 - ratio) / 0.35 : 0);
+  }
+
+  setXp(xp: number, xpNext: number, level: number): void {
+    const x = Math.floor(xp);
+    const n = Math.round(xpNext);
+    if (x === this.lastXp && n === this.lastXpNext && level === this.lastLevel) return;
+    this.lastXp = x;
+    this.lastXpNext = n;
+    this.lastLevel = level;
+    this.xpFill.style.width = `${Math.max(0, Math.min(100, (xp / xpNext) * 100))}%`;
+    const xpEl = this.root.querySelector('#hud-xp-txt') as HTMLElement;
+    xpEl.textContent = `${x} / ${n}`;
+    this.levelNum.textContent = String(level);
+  }
+
+  setWave(wave: number, enemies: number, intermission: number | null, time: number): void {
+    if (wave !== this.lastWave) {
+      this.lastWave = wave;
+      this.waveTxt.textContent = wave > 0 ? `Welle ${wave}` : 'Bereit';
+    }
+    if (enemies !== this.lastEnemies) {
+      this.lastEnemies = enemies;
+      this.enemyTxt.innerHTML = `Gegner: <b>${enemies}</b>`;
+    }
+    const t = intermission !== null && intermission > 0 ? `Nächste in ${Math.ceil(intermission)}` : formatTime(time);
+    if (t !== this.lastTimer) {
+      this.lastTimer = t;
+      this.timerTxt.textContent = t;
+    }
+  }
+
+  setKills(kills: number, time: number): void {
+    if (kills !== this.lastKills) {
+      this.lastKills = kills;
+      this.killsTxt.textContent = String(kills);
+    }
+    const t = formatTime(time);
+    if (t !== this.lastTime) {
+      this.lastTime = t;
+      this.timeTxt.textContent = t;
+    }
+  }
+
+  setDashReady(ready: boolean): void {
+    this.dashKey.classList.toggle('ready', ready);
+  }
+
+  setCharge(kind: 'none' | 'sword' | 'bow', ratio: number): void {
+    const p = Math.max(0, Math.min(1, ratio));
+    this.crosshair.classList.toggle('charging', kind !== 'none' && p > 0.01);
+    this.crosshair.classList.toggle('bow', kind === 'bow');
+    if (kind !== 'none') this.crosshair.style.setProperty('--p', p.toFixed(3));
+    this.swordMeter.style.width = kind === 'sword' ? `${p * 100}%` : '0%';
+    this.bowMeter.style.width = kind === 'bow' ? `${p * 100}%` : '0%';
+  }
+
+  announce(big: string, small = '', boss = false): void {
+    this.announceEl.querySelector('.big')!.textContent = big;
+    this.announceEl.querySelector('.small')!.textContent = small;
+    this.announceEl.classList.toggle('boss', boss);
+    this.announceEl.classList.remove('show');
+    void this.announceEl.offsetWidth;
+    this.announceEl.classList.add('show');
+    if (this.announceTimer) window.clearTimeout(this.announceTimer);
+    this.announceTimer = window.setTimeout(() => this.announceEl.classList.remove('show'), 2700);
+  }
+
+  showBoss(name: string): void {
+    this.bossName.textContent = name;
+    this.bossWrap.classList.add('active');
+    this.lastBossFrac = -1;
+  }
+
+  setBossHp(frac: number, hp: number, max: number): void {
+    const f = Math.max(0, Math.min(1, frac));
+    if (Math.abs(f - this.lastBossFrac) > 0.001) {
+      this.lastBossFrac = f;
+      this.bossFill.style.width = `${f * 100}%`;
+    }
+    this.bossHpTxt.textContent = `${Math.ceil(hp)} / ${Math.ceil(max)}`;
+  }
+
+  hideBoss(): void {
+    this.bossWrap.classList.remove('active');
+  }
+
+  flashHit(): void {
+    this.hitflash.style.transition = 'none';
+    this.hitflash.style.opacity = '1';
+    void this.hitflash.offsetWidth;
+    this.hitflash.style.transition = 'opacity 0.45s ease';
+    this.hitflash.style.opacity = '0';
+  }
+
+  hitmark(): void {
+    this.crosshair.classList.remove('hit');
+    void this.crosshair.offsetWidth;
+    this.crosshair.classList.add('hit');
+    if (this.hitmarkTimer) window.clearTimeout(this.hitmarkTimer);
+    this.hitmarkTimer = window.setTimeout(() => this.crosshair.classList.remove('hit'), 240);
+  }
+
+  // ---------------------------------------------------------- Damage-Text
+  spawnDamageText(pos: THREE.Vector3, text: string, kind: DmgKind = 'normal'): void {
+    let slot: DmgText | null = null;
+    for (let i = 0; i < this.dmgPool.length; i++) {
+      const idx = (this.dmgCursor + i) % this.dmgPool.length;
+      if (!this.dmgPool[idx].active) {
+        slot = this.dmgPool[idx];
+        this.dmgCursor = (idx + 1) % this.dmgPool.length;
+        break;
+      }
+    }
+    if (!slot) {
+      slot = this.dmgPool[this.dmgCursor];
+      this.dmgCursor = (this.dmgCursor + 1) % this.dmgPool.length;
+    }
+    slot.active = true;
+    slot.pos.copy(pos);
+    slot.maxLife = kind === 'crit' ? 0.95 : kind === 'player' ? 0.9 : 0.75;
+    slot.life = slot.maxLife;
+    slot.vy = kind === 'crit' ? 2.4 : 1.8;
+    slot.offsetX = (Math.random() - 0.5) * 44;
+    slot.scale = kind === 'crit' ? 1.45 : kind === 'player' ? 1.25 : 1;
+    slot.el.textContent = text;
+    slot.el.className = `dmg${kind === 'normal' ? '' : ' ' + kind}`;
+    slot.el.style.display = 'block';
+    slot.el.style.opacity = '1';
+  }
+
+  updateDamage(dt: number, camera: THREE.Camera): void {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    for (const d of this.dmgPool) {
+      if (!d.active) continue;
+      d.life -= dt;
+      if (d.life <= 0) {
+        d.active = false;
+        d.el.style.display = 'none';
+        continue;
+      }
+      d.pos.y += d.vy * dt;
+      d.vy *= Math.exp(-2.2 * dt);
+      const k = d.life / d.maxLife;
+      this.camVec.copy(d.pos).project(camera);
+      if (this.camVec.z > 1 || this.camVec.z < -1) {
+        d.el.style.opacity = '0';
+        continue;
+      }
+      const sx = (this.camVec.x * 0.5 + 0.5) * w + d.offsetX;
+      const sy = (-this.camVec.y * 0.5 + 0.5) * h;
+      const grow = 1 + (1 - k) * 0.15;
+      const scale = d.scale * grow;
+      const opacity = k < 0.35 ? k / 0.35 : 1;
+      d.el.style.left = `${sx.toFixed(1)}px`;
+      d.el.style.top = `${sy.toFixed(1)}px`;
+      d.el.style.opacity = opacity.toFixed(2);
+      d.el.style.transform = `translate(-50%, -50%) scale(${scale.toFixed(2)})`;
+    }
+  }
+}
+
+function weaponStats(w: WeaponDef): string {
+  if (w.melee) {
+    const m = w.melee;
+    return `Schaden <b>${m.dmg}</b> · Tempo <b>${(1 / Math.max(m.cd, m.dur * 0.9)).toFixed(1)}/s</b> · Reichweite <b>${m.range.toFixed(1)} m</b>`;
+  }
+  const r = w.ranged!;
+  const count = r.count > 1 ? ` ×${r.count}` : '';
+  const speed = r.charge > 0 ? `Aufladen <b>${r.charge.toFixed(1)} s</b>` : `Feuerrate <b>${r.rate ?? 6}/s</b>`;
+  return `Schaden <b>${r.dmg}${count}</b> · ${speed}`;
+}

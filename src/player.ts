@@ -1,0 +1,1761 @@
+import * as THREE from 'three';
+import type { Game } from './game';
+import type { Input } from './input';
+import { angleDelta, clamp, damp, dampAngle, easeOutCubic, lerp } from './math';
+import {
+  box,
+  cone,
+  cyl,
+  deform,
+  ell,
+  folds,
+  inside,
+  Kit,
+  lathe,
+  limb,
+  makeCharMaterial,
+  Rig,
+  sphere,
+  torus,
+  tube,
+  type Surf,
+  type V3,
+} from './models';
+import { fbm } from './noise';
+import type { Enemy } from './enemies';
+import { makeGlowTexture } from './textures';
+import { WeaponTrail } from './trail';
+import { STARTER_WEAPONS, weaponById, type HeavyKind, type MeleeStyle, type ProjKind, type WeaponDef, type WeaponModel } from './weapons';
+
+/** Zweihändig geführte Waffen (linke Hand greift mit). */
+const TWO_HANDED = new Set(['hammer', 'scythe', 'spear']);
+
+interface Pose {
+  ax: number;
+  ay: number;
+  az: number;
+  f: number;
+  wx: number;
+  wz: number;
+  lax: number;
+  lay: number;
+  laz: number;
+  lf: number;
+  lwx: number;
+  twist: number;
+  lean: number;
+  hop: number;
+}
+
+interface Key {
+  t: number;
+  p: Partial<Pose>;
+  /** Ankunft an dieser Pose mit schnellem Ease-out (Schlagmoment) */
+  snap?: boolean;
+}
+
+interface Attack {
+  heavy: boolean;
+  style: MeleeStyle;
+  kind: HeavyKind | 'quick';
+  t: number;
+  dur: number;
+  side: number;
+  step: number;
+  scale: number;
+  hits: number[];
+  hitIdx: number;
+  hitSet: Set<number>;
+  tickT: number;
+  from: THREE.Vector3;
+  to: THREE.Vector3;
+  dashDir: THREE.Vector3;
+}
+
+function newAttack(heavy: boolean, style: MeleeStyle, kind: HeavyKind | 'quick', dur: number, side: number, step: number, scale: number, hits: number[]): Attack {
+  return {
+    heavy,
+    style,
+    kind,
+    t: 0,
+    dur,
+    side,
+    step,
+    scale,
+    hits,
+    hitIdx: 0,
+    hitSet: new Set<number>(),
+    tickT: 0,
+    from: new THREE.Vector3(),
+    to: new THREE.Vector3(),
+    dashDir: new THREE.Vector3(),
+  };
+}
+
+/** Zeitfenster (0..1) der eigentlichen Schlagbewegung eines normalen Angriffs. */
+function strikeWindow(a: Attack): [number, number] {
+  if (a.style === 'slash') return a.step === 2 ? [0.3, 0.56] : [0.28, 0.52];
+  if (a.style === 'thrust') return [0.34, 0.5];
+  if (a.style === 'smash') return [0.4, 0.58];
+  if (a.style === 'sweep') return [0.3, 0.55];
+  return [0.3, 0.48];
+}
+
+function smooth(u: number): number {
+  return u * u * (3 - 2 * u);
+}
+
+function mix(a: Pose, b: Pose, k: number): Pose {
+  const o = { ...a };
+  for (const key of Object.keys(o) as (keyof Pose)[]) o[key] = a[key] + (b[key] - a[key]) * k;
+  return o;
+}
+
+function distToSegment2D(p: THREE.Vector3, a: THREE.Vector3, b: THREE.Vector3): number {
+  const abx = b.x - a.x;
+  const abz = b.z - a.z;
+  const len2 = abx * abx + abz * abz || 0.0001;
+  const t = clamp(((p.x - a.x) * abx + (p.z - a.z) * abz) / len2, 0, 1);
+  return Math.hypot(a.x + abx * t - p.x, a.z + abz * t - p.z);
+}
+
+
+export interface PlayerStats {
+  maxHp: number;
+  hpRegen: number;
+  moveSpeed: number;
+  swordDamage: number;
+  swordRange: number;
+  attackSpeed: number;
+  critChance: number;
+  critMult: number;
+  bowDamage: number;
+  bowChargeSpeed: number;
+  multishot: number;
+  pierce: number;
+  lifesteal: number;
+  magnet: number;
+  knockback: number;
+  xpGain: number;
+  dashCooldown: number;
+  damageReduction: number;
+}
+
+export const BASE_STATS: PlayerStats = {
+  maxHp: 120,
+  hpRegen: 0,
+  moveSpeed: 7.4,
+  swordDamage: 28,
+  swordRange: 2.8,
+  attackSpeed: 1,
+  critChance: 0.08,
+  critMult: 1.8,
+  bowDamage: 32,
+  bowChargeSpeed: 1,
+  multishot: 0,
+  pierce: 0,
+  lifesteal: 0,
+  magnet: 3.4,
+  knockback: 1,
+  xpGain: 1,
+  dashCooldown: 1.5,
+  damageReduction: 0,
+};
+
+
+export class Player {
+  readonly group = new THREE.Group();
+  readonly pos = new THREE.Vector3();
+  readonly vel = new THREE.Vector3();
+  readonly facing = new THREE.Vector3(0, 0, -1);
+  yaw = Math.PI;
+
+  stats: PlayerStats = { ...BASE_STATS };
+  hp = BASE_STATS.maxHp;
+  level = 1;
+  xp = 0;
+  xpNext = 22;
+  pendingLevels = 0;
+  upgrades: Record<string, number> = {};
+  dead = false;
+
+  invuln = 0;
+  dashT = 0;
+  dashCdT = 0;
+  private dashDir = new THREE.Vector3();
+
+  // ---- Waffen
+  /** Besessene Waffen (Slots 1–0) */
+  inventory: string[] = [...STARTER_WEAPONS];
+  meleeIdx = 0;
+  rangedIdx = 1;
+  private modelCache = new Map<string, { model: WeaponModel; mat: THREE.MeshStandardMaterial }>();
+  private meleeModel!: WeaponModel;
+  private meleeMat!: THREE.MeshStandardMaterial;
+  private offModel: WeaponModel | null = null;
+  private rangedModel!: WeaponModel;
+  private rangedMat!: THREE.MeshStandardMaterial;
+  private rangedMuzzle = new THREE.Object3D();
+  private meleeTip = new THREE.Object3D();
+  private meleeBase = new THREE.Object3D();
+  private offTip = new THREE.Object3D();
+  private offBase = new THREE.Object3D();
+  private offHolder = new THREE.Group();
+  private throwHolder = new THREE.Group();
+  private trail!: WeaponTrail;
+  private trail2!: WeaponTrail;
+  private equipPop = 0;
+  private tmpA = new THREE.Vector3();
+  private tmpB = new THREE.Vector3();
+
+  // ---- Nahkampf
+  private swordHeld = false;
+  private swordHoldT = 0;
+  private swordCharging = false;
+  swordCharge = 0;
+  private swordCd = 0;
+  private atk: Attack | null = null;
+  private queued = false;
+  private comboStep = 0;
+  private comboT = 0;
+  private dualSide = 1;
+  private spinAngle = 0;
+
+  // ---- Fernkampf
+  bowDrawing = false;
+  bowCharge = 0;
+  private autoT = 0;
+  private throwT = -1;
+  private kick = 0;
+  /** Vertikaler Zielwinkel (rad), für die Bogen-Pose */
+  private aimPitch = 0;
+
+  // Effekte
+  private walkPhase = 0;
+  private time = 0;
+  private chargeFxT = 0;
+  private hurtFlash = 0;
+
+  // Mesh-Referenzen
+  private rig = new THREE.Group();
+  private armR = new THREE.Group();
+  private armL = new THREE.Group();
+  private legL = new THREE.Group();
+  private legR = new THREE.Group();
+  private cape = new THREE.Group();
+  private swordMesh = new THREE.Group();
+  private swordGlow!: THREE.Sprite;
+  private bowGroup = new THREE.Group();
+  private bowPivot = new THREE.Group();
+  private bowBack = new THREE.Group();
+  private bowArrow!: THREE.Group;
+  private bowGlow!: THREE.Sprite;
+  private stringTop!: THREE.Mesh;
+  private stringBot!: THREE.Mesh;
+  private bodyMat!: THREE.MeshStandardMaterial;
+  private capeMat!: THREE.MeshStandardMaterial;
+  private foreL = new THREE.Group();
+  private foreR = new THREE.Group();
+  private shinL = new THREE.Group();
+  private shinR = new THREE.Group();
+  private head!: THREE.Group;
+  private capeMesh!: THREE.Mesh;
+  private capeBase!: Float32Array;
+
+  private tmpMove = new THREE.Vector3();
+  private tmpV = new THREE.Vector3();
+
+  constructor(scene: THREE.Scene) {
+    this.buildMesh();
+    this.initWeapons(scene);
+    scene.add(this.group);
+    this.group.position.copy(this.pos);
+    this.group.rotation.y = this.yaw;
+  }
+
+  // ------------------------------------------------------------ Modell
+  private buildMesh(): void {
+    const g = this.rig;
+    this.group.add(g);
+
+    const PI = Math.PI;
+    const steel: Surf = { c: 0xa6b0b8, r: 0.28, m: 0.9, v: 0.08 };
+    const steelD: Surf = { c: 0x46525c, r: 0.35, m: 0.85 };
+    const enamel: Surf = { c: 0x2a5a5a, r: 0.35, m: 0.5 };
+    const gold: Surf = { c: 0xc9a24a, r: 0.28, m: 0.9, v: 0.05 };
+    const tunic: Surf = { c: 0x284a50, r: 0.85, v: 0.15 };
+    const leather: Surf = { c: 0x6a4428, r: 0.6, v: 0.18 };
+    const leatherD: Surf = { c: 0x3a2618, r: 0.7 };
+    const pants: Surf = { c: 0x2c2a30, r: 0.9 };
+    const crimson: Surf = { c: 0x8a1f30, r: 0.85, v: 0.15 };
+    const crimsonD: Surf = { c: 0x501422, r: 0.9 };
+    const skin: Surf = { c: 0xc99a76, r: 0.55, v: 0.05 };
+    const eye: Surf = { c: 0x9ffbea, r: 0.3, e: 0.7, v: 0 };
+
+    this.bodyMat = makeCharMaterial(0x8fd8ff, 0.22);
+    this.capeMat = makeCharMaterial(0xff8a7a, 0.15, THREE.DoubleSide);
+    const R = new Rig(this.bodyMat, true);
+
+    // ---- Rumpf, Gürtel, Waffenrock
+    const body = new Kit()
+      .add(folds(lathe([[0, 0.55], [0.33, 0.55], [0.3, 0.7], [0.27, 0.85], [0.26, 0.95], [0, 0.97]], 22), 8, 0.07, 0.55, 0.9), tunic)
+      .addMirrored(() => box(0.16, 0.26, 0.03, 0.01), steel, { p: [0.15, 0.76, 0.21], r: [-0.22, 0.35, 0] })
+      .add(box(0.2, 0.24, 0.03, 0.01), steelD, { p: [0, 0.76, -0.24], r: [0.2, 0, 0] })
+      .add(torus(0.285, 0.045, 6, 24), leather, { p: [0, 0.93, 0], r: [PI / 2, 0, 0], s: [1, 0.82, 1] })
+      .add(box(0.09, 0.08, 0.03, 0.01), gold, { p: [0, 0.93, 0.245] })
+      .add(box(0.1, 0.12, 0.07, 0.02), leatherD, { p: [-0.24, 0.86, 0.1], r: [0, -0.7, 0] })
+      .add(lathe([[0, 0.9], [0.27, 0.92], [0.29, 1.05], [0.33, 1.25], [0.35, 1.38], [0.3, 1.5], [0.17, 1.58], [0, 1.6]], 22), tunic, { s: [1, 1, 0.75] })
+      .add(ell(0.32, 0.28, 0.24), steel, { p: [0, 1.3, 0.06] })
+      .add(ell(0.3, 0.26, 0.17), steelD, { p: [0, 1.3, -0.07] })
+      .add(box(0.03, 0.34, 0.03, 0.01), gold, { p: [0, 1.28, 0.305] })
+      .add(new THREE.OctahedronGeometry(0.05), { ...enamel, e: 0.8, c: 0x4fd8c8 }, { p: [0, 1.38, 0.31], s: [1, 1.3, 0.5] })
+      .addMirrored(() => torus(0.1, 0.012, 5, 14, Math.PI), gold, { p: [0.13, 1.17, 0.24], r: [0, 0.5, PI] })
+      .add(torus(0.16, 0.07, 8, 20), crimson, { p: [0, 1.58, 0.01], r: [PI / 2, 0, 0] })
+      .add(box(0.12, 0.34, 0.025, 0.01), crimsonD, { p: [-0.1, 1.42, -0.23], r: [0.15, 0, -0.1] });
+    R.mesh(g, body);
+
+    // ---- Köcher an der Hüfte
+    const quiver = R.joint(g, 'quiver', [0.27, 0.98, -0.14], [0.35, 0, -0.25]);
+    const qk = new Kit()
+      .add(cyl(0.065, 0.055, 0.48, 12), leather)
+      .add(torus(0.066, 0.012, 5, 14), gold, { p: [0, 0.22, 0], r: [PI / 2, 0, 0] })
+      .add(torus(0.06, 0.012, 5, 14), gold, { p: [0, -0.2, 0], r: [PI / 2, 0, 0] });
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2;
+      const x = Math.cos(a) * 0.03;
+      const z = Math.sin(a) * 0.03;
+      qk.add(cyl(0.007, 0.007, 0.2, 5), leatherD, { p: [x, 0.3, z] });
+      qk.add(box(0.045, 0.09, 0.004, 0.001), { c: i % 2 ? 0xe8e2d0 : 0x4fd8c8, r: 0.8 }, { p: [x, 0.36, z], r: [0, a, 0] });
+    }
+    R.mesh(quiver, qk);
+
+    // ---- Kopf mit Kapuze und Halstuch
+    const head = R.joint(g, 'head', [0, 1.73, 0.01]);
+    this.head = head;
+    const hoodGeo = () => new THREE.SphereGeometry(0.215, 22, 14, PI / 2 + 0.85, Math.PI * 2 - 1.7);
+    R.mesh(
+      head,
+      new Kit()
+        .add(ell(0.15, 0.17, 0.155), skin, { p: [0, 0, 0.03] })
+        .add(hoodGeo(), crimson, { p: [0, 0.05, -0.02], s: [1, 1.15, 1.05] })
+        .add(inside(hoodGeo()), crimsonD, { p: [0, 0.05, -0.02], s: [0.97, 1.12, 1.02] })
+        .add(tube([[0, 0.12, -0.15], [0, 0.08, -0.3], [0, -0.06, -0.38]], 0.09, 0.01, 8, 10), crimson)
+        .add(ell(0.158, 0.085, 0.12), crimsonD, { p: [0, -0.09, 0.075] })
+        .add(torus(0.165, 0.03, 6, 22, Math.PI * 1.25), crimsonD, { p: [0, 0.03, 0.12], r: [0, 0, -PI * 0.125], s: [1, 1.25, 1] })
+        .add(ell(0.13, 0.05, 0.1), { c: 0x3a2a20, r: 0.8 }, { p: [0, 0.1, 0.1] })
+        .addMirrored(() => sphere(0.022, 8, 6), eye, { p: [0.055, 0.02, 0.168] }),
+    );
+
+    // ---- Arme
+    const upper = new Kit()
+      .add(ell(0.17, 0.13, 0.17), steel, { p: [0, 0.05, 0] })
+      .add(ell(0.155, 0.075, 0.16), enamel, { p: [0, -0.05, 0] })
+      .add(torus(0.15, 0.015, 5, 20), gold, { p: [0, -0.07, 0], r: [PI / 2, 0, 0] })
+      .add(limb(0.07, 0.06, 0.3), tunic)
+      .build();
+    const fore = new Kit()
+      .add(limb(0.065, 0.055, 0.27), leather)
+      .add(cyl(0.08, 0.07, 0.17, 12), steel, { p: [0, -0.13, 0] })
+      .add(torus(0.075, 0.01, 5, 14), gold, { p: [0, -0.215, 0], r: [PI / 2, 0, 0] })
+      .add(ell(0.06, 0.075, 0.065), leatherD, { p: [0, -0.31, 0.01] })
+      .add(ell(0.025, 0.04, 0.025), leatherD, { p: [0, -0.29, 0.06], r: [0.6, 0, 0] })
+      .build();
+    this.armR.position.set(0.41, 1.45, 0);
+    this.armL.position.set(-0.41, 1.45, 0);
+    g.add(this.armR, this.armL);
+    for (const [arm, foreJ] of [
+      [this.armR, this.foreR],
+      [this.armL, this.foreL],
+    ] as const) {
+      const m = new THREE.Mesh(upper, this.bodyMat);
+      m.castShadow = true;
+      arm.add(m);
+      foreJ.position.set(0, -0.3, 0);
+      arm.add(foreJ);
+      const f = new THREE.Mesh(fore, this.bodyMat);
+      f.castShadow = true;
+      foreJ.add(f);
+    }
+
+    // ---- Beine
+    const thigh = new Kit().add(limb(0.1, 0.085, 0.42), pants).add(cyl(0.105, 0.1, 0.1, 12), leather, { p: [0, -0.02, 0] }).build();
+    const shin = new Kit()
+      .add(limb(0.085, 0.075, 0.38), leather)
+      .add(cyl(0.1, 0.092, 0.08, 12), leatherD, { p: [0, -0.1, 0] })
+      .add(ell(0.08, 0.07, 0.06), steel, { p: [0, 0.0, 0.07] })
+      .add(box(0.1, 0.2, 0.04, 0.015), steel, { p: [0, -0.22, 0.075] })
+      .add(box(0.12, 0.09, 0.27, 0.04), leather, { p: [0, -0.4, 0.055] })
+      .add(box(0.125, 0.03, 0.28, 0.012), leatherD, { p: [0, -0.44, 0.055] })
+      .build();
+    this.legL.position.set(-0.14, 0.86, 0);
+    this.legR.position.set(0.14, 0.86, 0);
+    g.add(this.legL, this.legR);
+    for (const [leg, shinJ] of [
+      [this.legL, this.shinL],
+      [this.legR, this.shinR],
+    ] as const) {
+      const m = new THREE.Mesh(thigh, this.bodyMat);
+      m.castShadow = true;
+      leg.add(m);
+      shinJ.position.set(0, -0.42, 0);
+      leg.add(shinJ);
+      const s = new THREE.Mesh(shin, this.bodyMat);
+      s.castShadow = true;
+      shinJ.add(s);
+    }
+
+    // ---- Umhang (Stoffsimulation light: Vertices werden pro Frame verformt)
+    this.cape.position.set(0, 1.55, -0.21);
+    g.add(this.cape);
+    const capePlane = new THREE.PlaneGeometry(0.74, 1.12, 6, 12);
+    capePlane.translate(0, -0.56, 0);
+    deform(capePlane, (v) => {
+      const t = -v.y / 1.12;
+      v.x *= 1 + t * 0.35;
+      v.z = -(v.x * v.x) * 0.45 - t * 0.02;
+      if (t > 0.9) v.y += (fbm(v.x * 9, 1.7, 2, 3) - 0.5) * 0.12;
+    });
+    const capeGeo = new Kit().add(capePlane, crimson).build();
+    // dunklere Innenseite/Saum über Vertexfarben
+    const cc = capeGeo.attributes.color as THREE.BufferAttribute;
+    const cp = capeGeo.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < cc.count; i++) {
+      const k = 1 - Math.min(1, -cp.getY(i) / 1.12) * 0.35;
+      cc.setXYZ(i, cc.getX(i) * k, cc.getY(i) * k, cc.getZ(i) * k);
+    }
+    this.capeBase = (cp.array as Float32Array).slice();
+    this.capeMesh = new THREE.Mesh(capeGeo, this.capeMat);
+    this.capeMesh.castShadow = true;
+    this.capeMesh.frustumCulled = false;
+    this.cape.add(this.capeMesh);
+    this.cape.add(
+      new THREE.Mesh(
+        new Kit().add(box(0.5, 0.08, 0.06, 0.02), crimsonD, { p: [0, 0.0, 0.02] }).addMirrored(() => sphere(0.035, 10, 8), gold, { p: [0.2, 0.0, 0.06] }).build(),
+        this.bodyMat,
+      ),
+    );
+
+    // ---- Waffenhalter (Arme drehen in der Reihenfolge Gieren → Heben → Abspreizen)
+    this.armR.rotation.order = 'YXZ';
+    this.armL.rotation.order = 'YXZ';
+    this.foreR.add(this.swordMesh);
+    this.swordMesh.position.set(0, -0.31, 0.02);
+    this.swordMesh.rotation.x = Math.PI / 2;
+    this.foreL.add(this.offHolder);
+    this.offHolder.position.set(0, -0.31, 0.02);
+    this.offHolder.rotation.x = Math.PI / 2;
+    this.foreR.add(this.throwHolder);
+    this.throwHolder.position.set(0, -0.31, 0.02);
+    this.throwHolder.rotation.x = Math.PI / 2;
+
+    const glowTex = makeGlowTexture();
+    this.swordGlow = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: glowTex, color: 0xffd27a, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0 }),
+    );
+    this.swordGlow.scale.setScalar(1.6);
+
+    // ---- Fernkampfhand (dreht mit dem Zielwinkel um die linke Schulter)
+    this.bowPivot.position.set(-0.36, 1.42, 0);
+    g.add(this.bowPivot);
+    this.bowGroup.position.set(0, -0.12, 0.44);
+    this.bowGroup.visible = false;
+    this.bowPivot.add(this.bowGroup);
+    const stringMat = new THREE.MeshBasicMaterial({ color: 0xe8e2d0 });
+    const strGeo = new THREE.CylinderGeometry(0.005, 0.005, 1, 4);
+    this.stringTop = new THREE.Mesh(strGeo, stringMat);
+    this.stringBot = new THREE.Mesh(strGeo, stringMat);
+    this.bowGroup.add(this.stringTop, this.stringBot);
+
+    // Pfeil (Gruppe: Schaft, Spitze, Federn); Nocke bei z = -0.45
+    this.bowArrow = new THREE.Group();
+    const ak = new Kit()
+      .add(cyl(0.011, 0.011, 0.9, 6), { c: 0x8a6a44, r: 0.7 }, { r: [PI / 2, 0, 0] })
+      .add(cone(0.032, 0.12, 6), { ...steel, e: 0.6, c: 0xdff8ff }, { p: [0, 0, 0.5], r: [PI / 2, 0, 0] });
+    for (let i = 0; i < 3; i++) {
+      const a = (i / 3) * Math.PI * 2;
+      ak.add(box(0.004, 0.035, 0.12, 0.001), { c: 0x4fd8c8, r: 0.8, e: 0.4 }, { p: [Math.cos(a) * 0.02, Math.sin(a) * 0.02, -0.36], r: [0, 0, a] });
+    }
+    this.bowArrow.add(new THREE.Mesh(ak.build(), this.bodyMat));
+    this.bowArrow.position.set(0, 0, 0.24);
+    this.bowGroup.add(this.bowArrow);
+    this.bowGlow = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: glowTex, color: 0x8ff2e0, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0 }),
+    );
+    this.bowGlow.position.set(0, 0, 0.6);
+    this.bowGlow.scale.setScalar(1.2);
+    this.bowGroup.add(this.bowGlow);
+    this.updateBowString(-0.21);
+
+    // Halter auf dem Rücken
+    this.bowBack.position.set(0.04, 1.28, -0.32);
+    this.bowBack.rotation.set(0.12, 0, 0.55);
+    g.add(this.bowBack);
+
+    // Ruhepose
+    this.armR.rotation.set(-0.15, 0, 0.1);
+    this.armL.rotation.set(0, 0, -0.1);
+    this.cape.rotation.x = 0.1;
+  }
+
+  /** Sehne als zwei Segmente von den Bogenspitzen zur Pfeilnocke. */
+  private updateBowString(nockZ: number): void {
+    const nz = Math.min(-0.127, nockZ);
+    for (const [m, ty] of [
+      [this.stringTop, 0.5],
+      [this.stringBot, -0.5],
+    ] as const) {
+      const dy = ty;
+      const dz = -0.127 - nz;
+      const len = Math.hypot(dy, dz);
+      m.position.set(0, dy / 2, nz + dz / 2);
+      m.scale.set(1, len, 1);
+      m.rotation.set(Math.atan2(dz, dy), 0, 0);
+    }
+  }
+
+  // -------------------------------------------------------------- Logik
+  update(dt: number, input: Input, game: Game): void {
+    this.time += dt;
+    if (this.hurtFlash > 0) {
+      this.hurtFlash -= dt;
+      const k = Math.max(0, this.hurtFlash / 0.18) * 0.55;
+      this.bodyMat.emissive.setRGB(0.9 * k, 0.1 * k, 0.1 * k);
+      this.bodyMat.emissiveIntensity = 1;
+      this.capeMat.emissive.setRGB(0.9 * k, 0.1 * k, 0.1 * k);
+      this.capeMat.emissiveIntensity = 1;
+    }
+
+    if (this.dead) {
+      this.rig.rotation.x = damp(this.rig.rotation.x, -1.35, 6, dt);
+      this.rig.position.y = damp(this.rig.position.y, 0.25, 5, dt);
+      this.group.position.copy(this.pos);
+      return;
+    }
+
+    const stats = this.stats;
+    this.invuln = Math.max(0, this.invuln - dt);
+    this.dashCdT = Math.max(0, this.dashCdT - dt);
+    if (stats.hpRegen > 0 && this.hp < stats.maxHp) {
+      this.hp = Math.min(stats.maxHp, this.hp + stats.hpRegen * dt);
+    }
+
+    // ---- Bewegung relativ zur Kamera
+    const cy = game.cameraYaw;
+    const fwdX = -Math.sin(cy);
+    const fwdZ = -Math.cos(cy);
+    const rightX = Math.cos(cy);
+    const rightZ = -Math.sin(cy);
+    let ix = 0;
+    let iz = 0;
+    if (input.down('KeyW') || input.down('ArrowUp')) iz += 1;
+    if (input.down('KeyS') || input.down('ArrowDown')) iz -= 1;
+    if (input.down('KeyD') || input.down('ArrowRight')) ix += 1;
+    if (input.down('KeyA') || input.down('ArrowLeft')) ix -= 1;
+    const move = this.tmpMove.set(fwdX * iz + rightX * ix, 0, fwdZ * iz + rightZ * ix);
+    if (move.lengthSq() > 0) move.normalize();
+
+    // ---- Sprint / Ausweichrolle
+    const dashPressed = input.pressed('Space') || input.pressed('ShiftLeft') || input.pressed('ShiftRight');
+    if (dashPressed && this.dashCdT <= 0) {
+      if (move.lengthSq() > 0) this.dashDir.copy(move);
+      else this.dashDir.copy(this.facing);
+      this.dashT = 0.2;
+      this.dashCdT = stats.dashCooldown;
+      this.invuln = Math.max(this.invuln, 0.36);
+      game.audio.dash();
+      game.effects.ring(this.pos, 0x9fe8ff, 0.4, 2.3, 0.35, 0.55, true);
+      game.effects.burst(new THREE.Vector3(this.pos.x, this.pos.y + 1, this.pos.z), 0x9fe8ff, 10, 4, {
+        up: 0.5,
+        life: 0.35,
+        size: 0.14,
+      });
+      // laufende Aufladung / Angriff abbrechen (außer Spezialangriffen)
+      if (!(this.atk && this.atk.heavy)) this.cancelMelee();
+    }
+
+    if (this.dashT > 0) {
+      this.dashT -= dt;
+      this.vel.set(this.dashDir.x * 27, 0, this.dashDir.z * 27);
+      game.effects.trail(new THREE.Vector3(this.pos.x, this.pos.y + 0.9, this.pos.z), 0x7fdcff);
+    } else {
+      const slow = this.bowDrawing ? 0.55 : this.attackMoveFactor();
+      const maxSpeed = stats.moveSpeed * slow;
+      const lambda = 14;
+      this.vel.x = damp(this.vel.x, move.x * maxSpeed, lambda, dt);
+      this.vel.z = damp(this.vel.z, move.z * maxSpeed, lambda, dt);
+    }
+
+    this.pos.x += this.vel.x * dt;
+    this.pos.z += this.vel.z * dt;
+    game.world.resolve(this.pos, 0.45);
+    this.pos.y = game.world.heightAt(this.pos.x, this.pos.z);
+
+    // ---- Blickrichtung folgt der Kamera
+    const aim = game.aimDir;
+    this.aimPitch = damp(this.aimPitch, Math.asin(clamp(aim.y, -1, 1)), 20, dt);
+    const yawTarget = Math.atan2(aim.x, aim.z);
+    this.yaw += angleDelta(this.yaw, yawTarget) * (1 - Math.exp(-18 * dt));
+    this.group.rotation.y = this.yaw;
+    this.facing.set(Math.sin(this.yaw), 0, Math.cos(this.yaw));
+
+    // ---- Waffenwechsel (1–9, 0)
+    for (let i = 0; i < 10; i++) {
+      const key = i === 9 ? '0' : String(i + 1);
+      if (input.pressed(`Digit${key}`) || input.pressed(`Numpad${key}`)) this.equip(i, game);
+    }
+    // ---- Nahkampf & Fernkampf
+    this.updateMelee(dt, input, game);
+    this.updateRanged(dt, input, game);
+    game.world.resolve(this.pos, 0.45);
+    this.pos.y = game.world.heightAt(this.pos.x, this.pos.z);
+
+    this.group.position.copy(this.pos);
+    this.animate(dt);
+  }
+
+  // ================================================================ Waffen
+  get meleeDef(): WeaponDef {
+    return weaponById(this.inventory[this.meleeIdx]);
+  }
+
+  get rangedDef(): WeaponDef {
+    return weaponById(this.inventory[this.rangedIdx]);
+  }
+
+  private get meleeMult(): number {
+    return this.stats.swordDamage / BASE_STATS.swordDamage;
+  }
+
+  private get rangeBonus(): number {
+    return this.stats.swordRange - BASE_STATS.swordRange;
+  }
+
+  private get rangedMult(): number {
+    return this.stats.bowDamage / BASE_STATS.bowDamage;
+  }
+
+  private getModel(def: WeaponDef): { model: WeaponModel; mat: THREE.MeshStandardMaterial } {
+    let c = this.modelCache.get(def.id);
+    if (!c) {
+      const mat = makeCharMaterial(def.color, 0.18);
+      c = { model: def.build(mat), mat };
+      this.modelCache.set(def.id, c);
+    }
+    return c;
+  }
+
+  /** Erstellt die Trails (benötigt die Szene). */
+  initWeapons(scene: THREE.Scene): void {
+    this.trail = new WeaponTrail(scene);
+    this.trail2 = new WeaponTrail(scene);
+    this.equipMeleeModel();
+    this.equipRangedModel();
+  }
+
+  private equipMeleeModel(): void {
+    const def = this.meleeDef;
+    for (const ch of [...this.swordMesh.children]) this.swordMesh.remove(ch);
+    for (const ch of [...this.offHolder.children]) this.offHolder.remove(ch);
+    const { model, mat } = this.getModel(def);
+    this.meleeModel = model;
+    this.meleeMat = mat;
+    this.swordMesh.add(model.root);
+    model.root.add(this.meleeBase, this.meleeTip, this.swordGlow);
+    this.meleeBase.position.set(0, model.length * 0.5, 0);
+    this.meleeTip.position.set(0, model.length, 0);
+    this.swordGlow.position.set(0, model.length * 0.78, 0);
+    (this.swordGlow.material as THREE.SpriteMaterial).color.setHex(def.color);
+    this.trail.setColor(def.color, 1);
+    this.offModel = null;
+    if (def.offhand) {
+      const key = `${def.id}#off`;
+      let off = this.modelCache.get(key);
+      if (!off) {
+        off = { model: def.build(mat), mat };
+        this.modelCache.set(key, off);
+      }
+      this.offModel = off.model;
+      this.offHolder.add(off.model.root);
+      off.model.root.add(this.offBase, this.offTip);
+      this.offBase.position.set(0, off.model.length * 0.45, 0);
+      this.offTip.position.set(0, off.model.length, 0);
+      this.trail2.setColor(def.color, 1);
+    }
+  }
+
+  private equipRangedModel(): void {
+    const def = this.rangedDef;
+    const { model, mat } = this.getModel(def);
+    this.rangedModel?.root.removeFromParent();
+    this.rangedModel = model;
+    this.rangedMat = mat;
+    model.root.add(this.rangedMuzzle);
+    this.rangedMuzzle.position.copy(model.muzzle ?? new THREE.Vector3(0, 0, 0.6));
+    (this.bowGlow.material as THREE.SpriteMaterial).color.setHex(def.color);
+    this.placeRanged(false);
+  }
+
+  /** Hängt die Fernkampfwaffe in die Hand (beim Zielen) oder auf den Rücken. */
+  private placeRanged(inHand: boolean): void {
+    const r = this.rangedDef.ranged!;
+    const root = this.rangedModel.root;
+    root.removeFromParent();
+    root.position.set(0, 0, 0);
+    root.rotation.set(0, 0, 0);
+    root.scale.setScalar(1);
+    const isBow = r.pose === 'bow';
+    this.stringTop.visible = isBow;
+    this.stringBot.visible = isBow;
+    this.bowArrow.visible = isBow;
+    if (inHand) {
+      if (r.pose === 'throw') {
+        this.throwHolder.add(root);
+      } else {
+        this.bowGroup.add(root);
+        if (r.pose === 'crossbow') root.position.set(0.16, 0.02, -0.05);
+        else if (r.pose === 'staff') {
+          root.position.set(0, 0.08, -0.1);
+          root.rotation.x = 0.18;
+        }
+      }
+    } else {
+      this.bowBack.add(root);
+      if (isBow) root.rotation.y = Math.PI / 2;
+      else if (r.pose === 'crossbow') root.rotation.set(Math.PI / 2, 0, 0);
+      else if (r.pose === 'throw') root.position.set(0, -0.1, 0);
+      if (r.pose === 'staff') root.scale.setScalar(0.85);
+    }
+  }
+
+  /** Wechselt auf den Inventarplatz `i` (Zahlentasten). */
+  equip(i: number, game: Game): void {
+    if (i < 0 || i >= this.inventory.length) return;
+    const def = weaponById(this.inventory[i]);
+    if (def.cat === 'melee') {
+      if (i === this.meleeIdx) return;
+      this.meleeIdx = i;
+      this.cancelMelee();
+      this.equipMeleeModel();
+    } else {
+      if (i === this.rangedIdx) return;
+      this.rangedIdx = i;
+      this.bowDrawing = false;
+      this.bowCharge = 0;
+      this.equipRangedModel();
+    }
+    this.equipPop = 1;
+    game.audio.uiClick();
+    game.effects.burst(new THREE.Vector3(this.pos.x, this.pos.y + 1.2, this.pos.z), def.color, 12, 3, { up: 0.8, life: 0.45, size: 0.1, gravity: -2 });
+    game.ui.weaponToast(def, i);
+  }
+
+  /** Nimmt eine neue Waffe auf (optional anstelle von Platz `replace`) und rüstet sie aus. */
+  addWeapon(id: string, game: Game, replace = -1): void {
+    let idx: number;
+    if (replace >= 0 && replace < this.inventory.length) {
+      this.inventory[replace] = id;
+      idx = replace;
+      // falls eine aktive Waffe ersetzt wurde: Index der anderen Kategorie gültig halten
+      const cat = weaponById(id).cat;
+      if (replace === this.meleeIdx && cat !== 'melee') this.meleeIdx = this.inventory.findIndex((w) => weaponById(w).cat === 'melee');
+      if (replace === this.rangedIdx && cat !== 'ranged') this.rangedIdx = this.inventory.findIndex((w) => weaponById(w).cat === 'ranged');
+    } else {
+      this.inventory.push(id);
+      idx = this.inventory.length - 1;
+    }
+    const def = weaponById(id);
+    if (def.cat === 'melee') this.meleeIdx = -1;
+    else this.rangedIdx = -1;
+    this.equip(idx, game);
+    // nach Ersatz sicherstellen, dass die Modelle stimmen
+    this.equipMeleeModel();
+    this.equipRangedModel();
+  }
+
+  private cancelMelee(): void {
+    this.swordHeld = false;
+    this.swordCharging = false;
+    this.swordCharge = 0;
+    this.swordHoldT = 0;
+    this.atk = null;
+    this.queued = false;
+  }
+
+  private roll(base: number, critBonus = 0): { dmg: number; crit: boolean } {
+    const crit = Math.random() < this.stats.critChance + critBonus;
+    return { dmg: base * (crit ? this.stats.critMult : 1), crit };
+  }
+
+  // ============================================================ Nahkampf
+  private updateMelee(dt: number, input: Input, game: Game): void {
+    const m = this.meleeDef.melee!;
+    this.comboT -= dt;
+    this.swordCd = Math.max(0, this.swordCd - dt);
+
+    if (input.leftPressed && !this.bowDrawing && !(this.atk && this.atk.heavy)) {
+      this.swordHeld = true;
+      this.swordHoldT = 0;
+      this.swordCharging = false;
+      this.swordCharge = 0;
+    }
+
+    if (this.swordHeld) {
+      this.swordHoldT += dt;
+      if (!this.swordCharging && this.swordHoldT >= 0.18 && !this.atk) {
+        this.swordCharging = true;
+        this.swordCharge = 0;
+        game.audio.bowDraw();
+      }
+      if (this.swordCharging) {
+        const chargeTime = m.charge / Math.sqrt(this.stats.attackSpeed);
+        this.swordCharge = Math.min(1, this.swordCharge + dt / chargeTime);
+        this.chargeFxT -= dt;
+        if (this.chargeFxT <= 0) {
+          this.chargeFxT = 0.06;
+          this.meleeTip.getWorldPosition(this.tmpV);
+          const col = this.meleeDef.color;
+          game.effects.burst(this.tmpV, this.swordCharge >= 1 ? 0xfff0c0 : col, 2, 1.2, { up: 1.1, life: 0.4, size: 0.09, gravity: -3.5, drag: 1 });
+        }
+        if (this.swordCharge >= 1 && Math.random() < dt * 12) {
+          game.effects.ring(this.pos, this.meleeDef.color, 1.0, 2.4, 0.4, 0.35, true);
+        }
+      }
+      if (!input.left) {
+        const wasCharging = this.swordCharging;
+        const charge = this.swordCharge;
+        this.swordHeld = false;
+        this.swordCharging = false;
+        this.swordCharge = 0;
+        this.swordHoldT = 0;
+        if (wasCharging && charge >= 0.3) this.startHeavy(game, charge);
+        else if (!this.atk && this.swordCd <= 0) this.startQuick(game);
+        else if (this.atk && !this.atk.heavy) this.queued = true;
+      }
+    }
+
+    if (this.atk) this.stepAttack(dt, game);
+    else if (this.queued) {
+      this.queued = false;
+      if (!this.bowDrawing) this.startQuick(game);
+    }
+  }
+
+  private startQuick(game: Game): void {
+    const def = this.meleeDef;
+    const m = def.melee!;
+    const spd = Math.sqrt(this.stats.attackSpeed);
+    const steps = m.style === 'slash' ? 3 : 2;
+    this.comboStep = this.comboT > 0 ? (this.comboStep + 1) % steps : 0;
+    const step = this.comboStep;
+    let side = step % 2 === 0 ? 1 : -1;
+    if (m.style === 'dual') {
+      this.dualSide = -this.dualSide;
+      side = this.dualSide;
+    }
+    const finisher = m.style === 'slash' && step === 2;
+    const dur = (m.dur / spd) * (finisher ? 1.3 : 1);
+    const hitAt = { slash: finisher ? 0.5 : 0.42, thrust: 0.45, smash: 0.55, sweep: 0.46, dual: 0.45 }[m.style];
+    this.atk = newAttack(false, m.style, 'quick', dur, side, step, 1, [hitAt]);
+    this.swordCd = Math.max(dur * 0.9, m.cd / this.stats.attackSpeed);
+    this.comboT = dur + 0.5;
+    if (m.style === 'smash' || finisher) game.audio.heavySwing();
+    else game.audio.swing();
+  }
+
+  private startHeavy(game: Game, charge: number): void {
+    const def = this.meleeDef;
+    const m = def.melee!;
+    const scale = 0.85 + 0.35 * charge;
+    const spec: Record<HeavyKind, [number, number[]]> = {
+      whirl: [0.62, [0.32]],
+      chainwhirl: [0.8, [0.3, 0.62]],
+      reap: [0.72, [0.4]],
+      slam: [0.85, [0.6]],
+      lunge: [0.55, [0.5]],
+      flurry: [0.72, [0.12, 0.22, 0.32, 0.42, 0.52, 0.64]],
+      iai: [0.7, [0.48]],
+      cyclone: [1.7, []],
+      firewave: [0.62, [0.42]],
+      frostnova: [0.62, [0.42]],
+      storm: [0.78, [0.42]],
+    };
+    const [dur, hits] = spec[m.heavy];
+    this.atk = newAttack(true, m.style, m.heavy, dur, 1, 0, scale, hits);
+    this.atk.dashDir.copy(this.facing);
+    this.swordCd = 0.4 / this.stats.attackSpeed;
+    this.queued = false;
+    game.audio.heavySwing();
+    game.shake(0.22);
+  }
+
+  /** Fortschritt eines laufenden Angriffs: Treffer, Ausfallschritte, Dauerschaden. */
+  private stepAttack(dt: number, game: Game): void {
+    const a = this.atk!;
+    const prevP = a.t / a.dur;
+    a.t += dt;
+    const p = Math.min(1, a.t / a.dur);
+    const m = this.meleeDef.melee!;
+
+    // kleiner Ausfallschritt in der Schlagphase
+    if (!a.heavy) {
+      const lunge = { slash: a.step === 2 ? 0.5 : 0.28, thrust: 0.6, smash: 0.22, sweep: 0.32, dual: 0.22 }[a.style];
+      const [s0, s1] = strikeWindow(a);
+      if (p > s0 && prevP < s1) {
+        const k = lunge / ((s1 - s0) * a.dur);
+        this.pos.addScaledVector(a.dashDir.lengthSq() > 0 ? a.dashDir : this.facing, k * dt);
+      }
+    }
+
+    // Dauer-Effekte der Spezialangriffe
+    if (a.kind === 'lunge' && p > 0.12 && p < 0.46) {
+      this.invuln = Math.max(this.invuln, 0.1);
+      this.pos.addScaledVector(a.dashDir, (8 / (0.34 * a.dur)) * dt);
+      this.hitAlong(game, 1.5, m.heavyMult * a.scale * 0.7, a);
+      game.effects.trail(new THREE.Vector3(this.pos.x, this.pos.y + 1, this.pos.z), this.meleeDef.color);
+    }
+    if (a.kind === 'cyclone') {
+      a.tickT -= dt;
+      if (a.tickT <= 0) {
+        a.tickT = 0.19;
+        this.meleeHit(game, m.range + this.rangeBonus + 0.3, -2, m.heavyMult * a.scale, 7 * this.stats.knockback, false, { quiet: true });
+        game.effects.slash(this.pos, this.yaw + this.spinAngle, m.range + 0.6, this.meleeDef.color, 1, 0.2, 0.3, 0);
+      }
+    }
+    if (a.kind === 'iai' && prevP < 0.28 && p >= 0.28) {
+      a.from.copy(this.pos);
+      const dist = 7;
+      this.tmpV.copy(this.pos).addScaledVector(a.dashDir, dist);
+      game.world.resolve(this.tmpV, 0.45);
+      this.pos.copy(this.tmpV);
+      a.to.copy(this.pos);
+      this.invuln = Math.max(this.invuln, 0.5);
+      for (let i = 0; i <= 10; i++) {
+        this.tmpV.lerpVectors(a.from, a.to, i / 10);
+        this.tmpV.y += 1.1;
+        game.effects.burst(this.tmpV, this.meleeDef.color, 2, 1.5, { up: 0.3, life: 0.45, size: 0.12, gravity: 0, drag: 2 });
+      }
+      game.audio.dash();
+    }
+
+    // Trefferzeitpunkte
+    while (a.hitIdx < a.hits.length && p >= a.hits[a.hitIdx]) {
+      const idx = a.hitIdx++;
+      if (a.heavy) this.heavyHit(game, a, idx);
+      else this.quickHit(game, a);
+    }
+    if (a.t >= a.dur) this.atk = null;
+  }
+
+  private quickHit(game: Game, a: Attack): void {
+    const def = this.meleeDef;
+    const m = def.melee!;
+    const finisher = a.style === 'slash' && a.step === 2;
+    const range = m.range + this.rangeBonus;
+    const arcCos = Math.cos((m.arc * Math.PI) / 180);
+    const knock = m.knock * this.stats.knockback * (finisher ? 1.6 : 1);
+    const mult = finisher ? 1.45 : 1;
+    if (a.style === 'thrust') {
+      for (let i = 1; i <= 6; i++) {
+        this.tmpV.copy(this.pos).addScaledVector(this.facing, (range * i) / 6);
+        this.tmpV.y += 1.25;
+        game.effects.burst(this.tmpV, def.color, 1, 1, { up: 0.1, life: 0.22, size: 0.09, gravity: 0, drag: 4, dir: this.facing });
+      }
+    } else if (a.style !== 'dual') {
+      const tilt = finisher ? a.side * 0.9 : a.style === 'smash' ? 1.2 : a.side * 0.18;
+      game.effects.slash(this.pos, this.yaw, range + 0.1, def.color, a.style === 'smash' ? 0 : a.side, 0.2, 0.32, tilt);
+    }
+    this.meleeHit(game, range, arcCos, mult, knock, finisher);
+    if (a.style === 'smash') {
+      // Bodenaufschlag vor dem Spieler
+      this.tmpV.copy(this.pos).addScaledVector(this.facing, range * 0.7);
+      this.tmpV.y = game.world.heightAt(this.tmpV.x, this.tmpV.z);
+      this.meleeHit(game, 1.8, -2, 0.5, knock, false, { center: this.tmpV.clone(), quiet: true });
+      game.effects.ring(this.tmpV, def.color, 0.3, 2.4, 0.4, 0.8, true);
+      game.effects.burst(this.tmpV, 0xb8a888, 12, 4, { up: 1.2, life: 0.5, size: 0.13, gravity: 12 });
+      game.shake(0.35);
+    }
+  }
+
+  private heavyHit(game: Game, a: Attack, idx: number): void {
+    const def = this.meleeDef;
+    const m = def.melee!;
+    const range = m.range + this.rangeBonus;
+    const s = a.scale;
+    const kb = this.stats.knockback;
+    const P = this.pos;
+    const ground = new THREE.Vector3(P.x, P.y + 0.1, P.z);
+    switch (a.kind) {
+      case 'whirl':
+      case 'chainwhirl': {
+        const r = range * (a.kind === 'whirl' ? 1.65 : 2.1) * s;
+        this.meleeHit(game, r, -2, (m.heavyMult * s) / (a.kind === 'chainwhirl' ? 1.6 : 1), (a.kind === 'whirl' ? 13 : 22) * kb, true);
+        game.effects.ring(ground, def.color, 0.6, r * 1.1, 0.5, 0.85, true);
+        game.effects.burst(new THREE.Vector3(P.x, P.y + 0.6, P.z), def.color, 26, 9, { up: 0.35, life: 0.6, size: 0.15, gravity: 6 });
+        game.shake(0.55);
+        break;
+      }
+      case 'reap': {
+        const r = range * 1.8 * s;
+        this.meleeHit(game, r, -2, m.heavyMult * s, 4, true, { pull: 13 });
+        game.effects.ring(ground, def.color, r * 1.2, 0.5, 0.55, 0.9, true);
+        game.effects.burst(new THREE.Vector3(P.x, P.y + 1, P.z), def.color, 30, 7, { up: 0.5, life: 0.7, size: 0.14, gravity: -1 });
+        game.shake(0.5);
+        break;
+      }
+      case 'slam': {
+        this.tmpV.copy(P).addScaledVector(this.facing, 1.2);
+        this.tmpV.y = game.world.heightAt(this.tmpV.x, this.tmpV.z);
+        const r = 5.2 * s;
+        this.meleeHit(game, r, -2, m.heavyMult * s, 18 * kb, true, { center: this.tmpV.clone(), stun: 1.3 });
+        game.effects.ring(this.tmpV, def.color, 0.5, r * 1.15, 0.6, 1, true);
+        game.effects.ring(this.tmpV, 0xffffff, 0.3, r * 0.6, 0.35, 0.7, true);
+        game.effects.burst(this.tmpV, 0xb8a888, 40, 9, { up: 1.4, life: 0.8, size: 0.18, gravity: 14 });
+        game.effects.burst(this.tmpV, def.color, 20, 6, { up: 1, life: 0.6, size: 0.14, gravity: 4 });
+        game.audio.bossSlam();
+        game.shake(1.1);
+        game.hitStop(0.09);
+        break;
+      }
+      case 'lunge': {
+        this.meleeHit(game, range, Math.cos(0.6), m.heavyMult * s, 12 * kb, true);
+        game.effects.slash(P, this.yaw, range + 0.4, def.color, 0, 0.3, 0.9, 1.5);
+        break;
+      }
+      case 'flurry': {
+        const side = idx % 2 === 0 ? 1 : -1;
+        this.meleeHit(game, range * 1.05, Math.cos(((m.arc + 15) * Math.PI) / 180), m.heavyMult * s, 3 * kb, idx === a.hits.length - 1, { quiet: idx < a.hits.length - 1 });
+        game.effects.slash(P, this.yaw + side * 0.15, range, def.color, side, 0.16, 0.3, side * 0.5);
+        game.audio.swing();
+        break;
+      }
+      case 'iai': {
+        let n = 0;
+        for (const e of game.enemies.list) {
+          if (e.dead) continue;
+          const d = distToSegment2D(e.pos, a.from, a.to);
+          if (d - e.radius > 1.8) continue;
+          const { dmg, crit } = this.roll(m.dmg * this.meleeMult * m.heavyMult * s, (m.onHit?.crit ?? 0) + 0.25);
+          game.damageEnemy(e, dmg, crit, a.dashDir.x, a.dashDir.z, 8 * kb, 'sword');
+          if (m.onHit) game.applyOnHit(e, m.onHit, dmg);
+          n++;
+        }
+        for (let i = 0; i <= 14; i++) {
+          this.tmpV.lerpVectors(a.from, a.to, i / 14);
+          this.tmpV.y += 1.1;
+          game.effects.burst(this.tmpV, 0xffffff, 2, 3, { up: 0.4, life: 0.35, size: 0.1, gravity: 0, drag: 3 });
+        }
+        this.tmpA.set(a.from.x, a.from.y + 1.1, a.from.z);
+        this.tmpB.set(a.to.x, a.to.y + 1.1, a.to.z);
+        game.effects.bolt(this.tmpA, this.tmpB, def.color, 0.05, 0.3);
+        game.effects.slash(P, this.yaw, range + 0.5, 0xffffff, 1, 0.28, 0.9, 0.2);
+        if (n > 0) {
+          game.audio.swordHit(true);
+          game.hitStop(0.1);
+        }
+        game.shake(0.6);
+        break;
+      }
+      case 'firewave': {
+        const base = m.dmg * this.meleeMult * m.heavyMult * s * 0.7;
+        const angles = s > 1.1 ? [-0.32, 0, 0.32] : [0];
+        for (const ang of angles) {
+          const c = Math.cos(ang);
+          const sn = Math.sin(ang);
+          const dir = new THREE.Vector3(this.facing.x * c + this.facing.z * sn, 0, -this.facing.x * sn + this.facing.z * c);
+          const origin = new THREE.Vector3(P.x, P.y + 0.3, P.z).addScaledVector(dir, 0.8);
+          game.projectiles.spawnShot({ kind: 'firewave', origin, dir, speed: 15, dmg: base, crit: false, pierce: 999, knock: 6, color: def.color, charged: true, onHit: { burn: 0.5 }, life: 0.85 });
+        }
+        this.tmpV.copy(P).addScaledVector(this.facing, 1);
+        game.effects.ring(this.tmpV, def.color, 0.3, 3, 0.4, 0.9, true);
+        game.shake(0.45);
+        game.audio.bossSlam();
+        break;
+      }
+      case 'frostnova': {
+        const r = 6.5 * s;
+        this.meleeHit(game, r, -2, m.heavyMult * s * 0.6, 6 * kb, true, { slow: [0.8, 3.2] });
+        game.effects.ring(ground, def.color, 0.5, r, 0.6, 1, true);
+        game.effects.ring(ground, 0xffffff, 0.3, r * 0.7, 0.45, 0.6, true);
+        game.effects.burst(new THREE.Vector3(P.x, P.y + 0.5, P.z), def.color, 40, 10, { up: 0.5, life: 0.7, size: 0.16, gravity: 6 });
+        game.shake(0.5);
+        break;
+      }
+      case 'storm': {
+        const targets = game.enemies.list
+          .filter((e) => !e.dead && Math.hypot(e.pos.x - P.x, e.pos.z - P.z) < 13)
+          .sort((x, y) => Math.hypot(x.pos.x - P.x, x.pos.z - P.z) - Math.hypot(y.pos.x - P.x, y.pos.z - P.z))
+          .slice(0, 6 + Math.round(s * 2));
+        const dmg = m.dmg * this.meleeMult * m.heavyMult * s;
+        for (const e of targets) {
+          const top = new THREE.Vector3(e.pos.x + (Math.random() - 0.5) * 2, e.pos.y + 14, e.pos.z + (Math.random() - 0.5) * 2);
+          const hit = new THREE.Vector3(e.pos.x, e.pos.y + 0.2, e.pos.z);
+          game.effects.bolt(top, hit, def.color, 0.14, 0.32);
+          game.projectiles.explodeAt(game, hit, 1.8, dmg, def.color);
+          e.applyStun(0.6);
+        }
+        this.meleeTip.getWorldPosition(this.tmpV);
+        game.effects.bolt(new THREE.Vector3(this.tmpV.x, this.tmpV.y + 12, this.tmpV.z), this.tmpV, def.color, 0.1, 0.3);
+        game.shake(0.7);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  /** Lunge: alles in der Nähe des Spielers während des Sturmangriffs trifft einmal. */
+  private hitAlong(game: Game, radius: number, mult: number, a: Attack): void {
+    const m = this.meleeDef.melee!;
+    for (const e of game.enemies.list) {
+      if (e.dead || a.hitSet.has(e.id)) continue;
+      const dx = e.pos.x - this.pos.x;
+      const dz = e.pos.z - this.pos.z;
+      if (Math.hypot(dx, dz) - e.radius > radius) continue;
+      a.hitSet.add(e.id);
+      const { dmg, crit } = this.roll(m.dmg * this.meleeMult * mult, m.onHit?.crit ?? 0);
+      // seitlich wegschleudern
+      const side = dx * a.dashDir.z - dz * a.dashDir.x > 0 ? 1 : -1;
+      game.damageEnemy(e, dmg, crit, a.dashDir.z * side, -a.dashDir.x * side, 10 * this.stats.knockback, 'sword');
+      if (m.onHit) game.applyOnHit(e, m.onHit, dmg);
+      game.audio.swordHit(false);
+    }
+  }
+
+  private meleeHit(
+    game: Game,
+    radius: number,
+    arcCos: number,
+    mult: number,
+    knockback: number,
+    heavy: boolean,
+    opts: { center?: THREE.Vector3; pull?: number; stun?: number; slow?: [number, number]; quiet?: boolean } = {},
+  ): number {
+    const def = this.meleeDef;
+    const m = def.melee!;
+    const stats = this.stats;
+    const cx = opts.center ? opts.center.x : this.pos.x;
+    const cz = opts.center ? opts.center.z : this.pos.z;
+    let hits = 0;
+    let totalDmg = 0;
+    for (const e of game.enemies.list) {
+      if (e.dead) continue;
+      const dx = e.pos.x - cx;
+      const dz = e.pos.z - cz;
+      const dist = Math.hypot(dx, dz) || 0.0001;
+      if (dist - e.radius > radius) continue;
+      const nx = dx / dist;
+      const nz = dz / dist;
+      if (arcCos > -1 && nx * this.facing.x + nz * this.facing.z < arcCos) continue;
+      const { dmg, crit } = this.roll(m.dmg * this.meleeMult * mult, m.onHit?.crit ?? 0);
+      game.damageEnemy(e, dmg, crit, nx, nz, opts.pull ? 0 : knockback, 'sword');
+      if (opts.pull) e.pull(this.pos.x, this.pos.z, opts.pull);
+      if (opts.stun) e.applyStun(opts.stun);
+      if (opts.slow) e.applySlow(opts.slow[0], opts.slow[1]);
+      if (m.onHit) game.applyOnHit(e, m.onHit, dmg);
+      hits++;
+      totalDmg += dmg;
+      if (hits >= 45) break;
+    }
+    if (hits > 0) {
+      game.audio.swordHit(heavy);
+      if (!opts.quiet) {
+        game.shake(heavy ? 0.55 : 0.16);
+        game.hitStop(heavy ? 0.06 : 0.025);
+      }
+      if (stats.lifesteal > 0) this.heal(totalDmg * stats.lifesteal);
+    }
+    return hits;
+  }
+
+  /** Bewegungsfaktor während Angriffen. */
+  private attackMoveFactor(): number {
+    const a = this.atk;
+    if (!a) return this.swordCharging ? 0.78 : 1;
+    if (!a.heavy) return a.style === 'smash' ? 0.3 : 0.55;
+    switch (a.kind) {
+      case 'cyclone':
+        return 0.85;
+      case 'whirl':
+      case 'reap':
+      case 'chainwhirl':
+        return 0.5;
+      case 'lunge':
+      case 'iai':
+        return 0;
+      default:
+        return 0.15;
+    }
+  }
+
+  // ============================================================ Fernkampf
+  private updateRanged(dt: number, input: Input, game: Game): void {
+    const def = this.rangedDef;
+    const r = def.ranged!;
+    if (this.throwT >= 0) {
+      this.throwT += dt;
+      if (this.throwT > 0.32) this.throwT = -1;
+    }
+    this.kick = Math.max(0, this.kick - dt * 6);
+
+    if (input.rightPressed && !this.dead && !(this.atk && this.atk.heavy)) {
+      this.swordHeld = false;
+      this.swordCharging = false;
+      this.swordCharge = 0;
+      this.atk = null;
+      this.queued = false;
+      this.bowDrawing = true;
+      this.bowCharge = 0;
+      this.autoT = 0;
+      this.placeRanged(true);
+      game.audio.bowDraw();
+    }
+    if (!this.bowDrawing) return;
+
+    if (r.charge > 0) {
+      this.bowCharge = Math.min(1, this.bowCharge + (dt * this.stats.bowChargeSpeed) / r.charge);
+      if (!input.right) {
+        this.fireRanged(game, this.bowCharge);
+        this.bowDrawing = false;
+        this.bowCharge = 0;
+        if (r.pose !== 'throw') this.placeRanged(false);
+      }
+    } else {
+      // Dauerfeuer
+      this.autoT -= dt;
+      if (this.autoT <= 0) {
+        this.autoT += 1 / ((r.rate ?? 6) * Math.sqrt(this.stats.bowChargeSpeed));
+        if (this.autoT < 0) this.autoT = 0;
+        this.fireRanged(game, 0.5);
+      }
+      if (!input.right) {
+        this.bowDrawing = false;
+        this.placeRanged(false);
+      }
+    }
+  }
+
+  private fireRanged(game: Game, c: number): void {
+    const def = this.rangedDef;
+    const r = def.ranged!;
+    const stats = this.stats;
+    const full = r.charge > 0 && c >= 0.98;
+    const k = r.charge > 0 ? 0.45 + (r.chargedMult - 0.45) * c : 1;
+    const dmgBase = r.dmg * this.rangedMult * k;
+    const kind: ProjKind = full && r.chargedProj ? r.chargedProj : r.proj;
+    const count = (full && r.chargedCount ? r.chargedCount : r.count) + (kind === 'lightning' ? 0 : stats.multishot);
+    const pierce = r.pierce + stats.pierce + (full ? (r.chargedPierce ?? 0) : 0);
+    const explode = full ? (r.chargedExplode ?? r.explode ?? 0) : (r.explode ?? 0);
+    const bounce = full ? (r.chargedBounce ?? r.bounce ?? 0) : (r.bounce ?? 0);
+    const speed = r.speed * (r.pose === 'bow' ? 1 + 0.7 * c : 1 + 0.2 * c);
+
+    // Abschusspunkt
+    const origin = new THREE.Vector3();
+    if (r.pose === 'bow') origin.set(this.pos.x, this.pos.y + 1.4, this.pos.z).addScaledVector(this.facing, 0.7);
+    else if (r.pose === 'throw') this.throwHolder.getWorldPosition(origin);
+    else this.rangedMuzzle.getWorldPosition(origin);
+
+    // Ziel = Punkt unter dem Fadenkreuz (bei Wurfwaffen mit Fallausgleich)
+    const target = game.aimPoint.clone();
+    if (r.gravity) {
+      const d = Math.hypot(target.x - origin.x, target.z - origin.z);
+      const tf = d / Math.max(1, speed);
+      target.y += 0.5 * r.gravity * tf * tf;
+    }
+    const dir = target.sub(origin).normalize();
+    if (dir.lengthSq() < 0.5) dir.copy(game.aimDir);
+
+    if (kind === 'lightning') {
+      const chains = (full ? (r.chargedChain ?? r.chain ?? 3) : (r.chain ?? 3)) + stats.multishot;
+      const first = this.findAimedEnemy(game, origin, game.aimPoint);
+      const crit = Math.random() < stats.critChance + (r.onHit?.crit ?? 0);
+      game.projectiles.chainLightning(game, origin, first, game.aimPoint, dmgBase * (crit ? stats.critMult : 1), chains, crit, def.color, r.onHit);
+    } else {
+      const spread = r.spread * (count > 1 ? 1 : 0);
+      for (let i = 0; i < count; i++) {
+        const ang = count > 1 ? lerp(-spread * (count - 1) * 0.5, spread * (count - 1) * 0.5, i / (count - 1)) : (Math.random() - 0.5) * r.spread * 0.3;
+        const cs = Math.cos(ang);
+        const sn = Math.sin(ang);
+        const d = new THREE.Vector3(dir.x * cs + dir.z * sn, dir.y, -dir.x * sn + dir.z * cs).normalize();
+        const crit = Math.random() < stats.critChance + (r.onHit?.crit ?? 0);
+        game.projectiles.spawnShot({
+          kind,
+          origin,
+          dir: d,
+          speed,
+          dmg: dmgBase * (crit ? stats.critMult : 1),
+          crit,
+          pierce,
+          knock: 5 * (full ? 1.5 : 1),
+          color: def.color,
+          charged: full,
+          gravity: r.gravity,
+          explode,
+          bounce,
+          homing: r.homing,
+          returns: r.returns,
+          onHit: r.onHit,
+        });
+      }
+    }
+
+    game.audio.bowShoot(full);
+    game.shake(r.charge > 0 ? 0.08 + c * 0.22 : 0.03);
+    game.effects.burst(origin, def.color, r.charge > 0 ? 4 + Math.round(c * 6) : 2, 4, { up: 0.3, life: 0.3, size: 0.1, gravity: 0, dir });
+    if (full) game.effects.ring(this.pos, def.color, 0.4, 1.8, 0.3, 0.4, true);
+    this.kick = 1;
+    if (r.pose === 'throw') {
+      this.throwT = 0;
+      this.placeRanged(false);
+    }
+  }
+
+  /** Gegner, der dem Zielstrahl am nächsten liegt (für Blitze). */
+  private findAimedEnemy(game: Game, from: THREE.Vector3, to: THREE.Vector3): Enemy | null {
+    let best: Enemy | null = null;
+    let bestT = Infinity;
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const dz = to.z - from.z;
+    const len2 = dx * dx + dy * dy + dz * dz || 1;
+    for (const e of game.enemies.list) {
+      if (e.dead) continue;
+      const ex = e.pos.x - from.x;
+      const ey = e.pos.y + e.height * 0.5 - from.y;
+      const ez = e.pos.z - from.z;
+      const t = clamp((ex * dx + ey * dy + ez * dz) / len2, 0, 1.15);
+      const qx = from.x + dx * t - e.pos.x;
+      const qy = from.y + dy * t - (e.pos.y + e.height * 0.5);
+      const qz = from.z + dz * t - e.pos.z;
+      const d = Math.sqrt(qx * qx + qy * qy + qz * qz);
+      if (d < e.radius + 1.4 && t < bestT) {
+        bestT = t;
+        best = e;
+      }
+    }
+    return best;
+  }
+
+  /** Bricht laufende Aufladungen ab (z. B. bei Pause oder Level-Up). */
+  cancelActions(): void {
+    this.cancelMelee();
+    if (this.bowDrawing) {
+      this.bowDrawing = false;
+      this.placeRanged(false);
+    }
+    this.bowCharge = 0;
+  }
+
+  // ---- Schaden / Heilung / XP
+  takeDamage(amount: number, game: Game): void {
+    if (this.dead || this.invuln > 0 || this.dashT > 0) return;
+    const dmg = Math.max(1, amount * (1 - this.stats.damageReduction));
+    this.hp -= dmg;
+    this.invuln = 0.7;
+    this.hurtFlash = 0.18;
+    game.onPlayerHurt(dmg);
+    if (this.hp <= 0) {
+      this.hp = 0;
+      this.dead = true;
+      this.cancelActions();
+      game.onPlayerDeath();
+    }
+  }
+
+  heal(amount: number): void {
+    if (this.dead || amount <= 0) return;
+    this.hp = Math.min(this.stats.maxHp, this.hp + amount);
+  }
+
+  gainXp(raw: number): void {
+    this.xp += raw * this.stats.xpGain;
+    while (this.xp >= this.xpNext) {
+      this.xp -= this.xpNext;
+      this.level++;
+      this.xpNext = Math.round(18 + this.level * 14 + Math.pow(this.level, 1.55) * 2.5);
+      this.pendingLevels++;
+    }
+  }
+
+  // ---- Animation
+  private animate(dt: number): void {
+    const speed = Math.hypot(this.vel.x, this.vel.z);
+    const speedFactor = clamp(speed / Math.max(1, this.stats.moveSpeed), 0, 1.35);
+    const dashing = this.dashT > 0;
+    this.walkPhase += dt * (5 + speed * 1.15) * (dashing ? 0.3 : 1);
+    const sw = Math.sin(this.walkPhase);
+    const t = this.time;
+
+    // Beine
+    const legAmp = dashing ? 0.9 : 0.72 * Math.min(1, speedFactor);
+    this.legL.rotation.x = dashing ? -0.7 : sw * legAmp;
+    this.legR.rotation.x = dashing ? 0.9 : -sw * legAmp;
+    // Knie: beugen in der Schwungphase, leicht gebeugt im Stand
+    const kneeAmp = Math.min(1, speedFactor) * 1.15;
+    this.shinL.rotation.x = dashing ? 1.1 : 0.06 + Math.max(0, sw) * kneeAmp;
+    this.shinR.rotation.x = dashing ? 0.3 : 0.06 + Math.max(0, -sw) * kneeAmp;
+
+    // Körper
+    const bob = dashing ? -0.15 : Math.abs(Math.cos(this.walkPhase)) * 0.07 * Math.min(1, speedFactor);
+    this.rig.position.y = bob + Math.sin(t * 2.4) * 0.012;
+    this.rig.rotation.x = dashing ? 0.35 : 0.07 * speedFactor;
+    this.rig.rotation.z = Math.sin(this.walkPhase) * 0.025 * speedFactor;
+
+    // Umhang
+    this.cape.rotation.x = 0.1 + speedFactor * 0.22 + Math.sin(t * 2.7) * 0.025 + (dashing ? 0.35 : 0);
+    this.cape.rotation.z = Math.sin(this.walkPhase) * 0.04 + Math.sin(t * 1.6) * 0.015;
+    this.animateCape(t, speedFactor, dashing);
+    // Kopf: leichtes Mitschwingen, beim Zielen in Zielrichtung neigen
+    this.head.rotation.x = this.bowDrawing ? -this.aimPitch * 0.6 : Math.sin(t * 1.7) * 0.03;
+    this.head.rotation.y = Math.sin(this.walkPhase) * 0.05 * speedFactor;
+
+    // ---- Arme, Waffen, Körperdrehung
+    const pose = this.basePose(t, sw, speedFactor);
+    let trailOn = false;
+    if (this.atk) {
+      const res = this.attackPose(this.atk, pose);
+      Object.assign(pose, res.pose);
+      trailOn = res.trail;
+    }
+    // Spin-Angriffe drehen den ganzen Körper
+    const a = this.atk;
+    if (a && a.heavy && (a.kind === 'whirl' || a.kind === 'reap' || a.kind === 'chainwhirl')) {
+      const turns = a.kind === 'chainwhirl' ? 2 : 1;
+      const u = clamp((a.t / a.dur - 0.14) / 0.64, 0, 1);
+      this.spinAngle = turns * Math.PI * 2 * smooth(u) * (a.kind === 'reap' ? -1 : 1);
+    } else if (a && a.heavy && a.kind === 'cyclone') {
+      this.spinAngle += dt * 15;
+    } else {
+      const target = Math.round(this.spinAngle / (Math.PI * 2)) * Math.PI * 2;
+      this.spinAngle = damp(this.spinAngle, target, 14, dt);
+    }
+
+    this.armR.rotation.set(pose.ax, pose.ay, pose.az);
+    this.foreR.rotation.x = pose.f;
+    this.swordMesh.rotation.set(pose.wx, 0, pose.wz);
+    this.armL.rotation.set(pose.lax, pose.lay, pose.laz);
+    this.foreL.rotation.x = pose.lf;
+    this.offHolder.rotation.set(pose.lwx, 0, 0);
+    this.throwHolder.rotation.set(Math.PI / 2 + 0.4, 0, 0);
+    this.rig.rotation.y = pose.twist + this.spinAngle;
+    this.rig.rotation.x += pose.lean;
+    this.rig.position.y += pose.hop;
+
+    // ---- Waffen sichtbar / Ausrüst-Effekt
+    const hideMelee = this.bowDrawing || this.throwT >= 0;
+    this.swordMesh.visible = !hideMelee;
+    this.offHolder.visible = !hideMelee;
+    this.equipPop = Math.max(0, this.equipPop - dt * 3.2);
+    const pop = 1 + Math.sin(this.equipPop * Math.PI) * 0.35;
+    this.meleeModel.root.scale.setScalar(pop);
+    if (this.offModel) this.offModel.root.scale.setScalar(pop);
+
+    // ---- Aufladeleuchten der Nahkampfwaffe
+    const def = this.meleeDef;
+    const charging = this.swordCharging;
+    const heavyActive = !!(this.atk && this.atk.heavy);
+    this.swordGlow.visible = charging || heavyActive;
+    if (charging) {
+      const pulse = 0.85 + Math.sin(t * 20) * 0.1;
+      this.swordGlow.scale.setScalar((0.8 + this.swordCharge * 2.0) * pulse);
+      (this.swordGlow.material as THREE.SpriteMaterial).opacity = 0.35 + this.swordCharge * 0.45;
+      this.meleeMat.emissive.setHex(def.color).multiplyScalar(0.15 + this.swordCharge * 0.6 + Math.sin(t * 22) * 0.08 * this.swordCharge);
+    } else if (heavyActive) {
+      this.swordGlow.scale.setScalar(2.4);
+      (this.swordGlow.material as THREE.SpriteMaterial).opacity = 0.6;
+      this.meleeMat.emissive.setHex(def.color).multiplyScalar(0.7);
+    } else {
+      (this.swordGlow.material as THREE.SpriteMaterial).opacity = 0;
+      this.meleeMat.emissive.setRGB(0, 0, 0);
+    }
+
+    // ---- Fernkampfwaffe
+    const r = this.rangedDef.ranged!;
+    this.bowGroup.visible = this.bowDrawing && r.pose !== 'throw';
+    this.bowBack.visible = !this.bowDrawing || r.pose === 'throw';
+    if (this.bowDrawing) {
+      const c = this.bowCharge;
+      this.bowPivot.rotation.x = -this.aimPitch;
+      if (r.pose === 'bow') {
+        this.bowGroup.scale.setScalar(1 + c * 0.05);
+        this.bowArrow.position.z = 0.24 - c * 0.18;
+        this.bowArrow.visible = c > 0.05;
+        this.updateBowString(this.bowArrow.position.z - 0.45);
+        this.bowGroup.position.set(0, -0.12 + Math.sin(t * 3) * 0.01, 0.44 - c * 0.08);
+      } else {
+        this.bowGroup.scale.setScalar(1);
+        this.bowGroup.position.set(0, -0.12 - this.kick * 0.04, 0.44 - this.kick * 0.08);
+      }
+      const glowC = r.charge > 0 ? c : 0.35 + this.kick * 0.5;
+      this.bowGlow.scale.setScalar(0.4 + glowC * 1.1);
+      (this.bowGlow.material as THREE.SpriteMaterial).opacity = r.charge > 0 && c >= 0.98 ? 0.55 : glowC * 0.3;
+      this.rangedMat.emissive.setHex(this.rangedDef.color).multiplyScalar(glowC * 0.4);
+    } else {
+      this.rangedMat.emissive.setRGB(0, 0, 0);
+    }
+    if (this.bowGlow.parent !== (r.pose === 'bow' ? this.bowGroup : this.rangedMuzzle)) {
+      (r.pose === 'bow' ? this.bowGroup : this.rangedMuzzle).add(this.bowGlow);
+      this.bowGlow.position.set(0, 0, r.pose === 'bow' ? 0.6 : 0);
+    }
+
+    // ---- Leuchtspur
+    this.group.updateMatrixWorld(true);
+    this.meleeBase.getWorldPosition(this.tmpA);
+    this.meleeTip.getWorldPosition(this.tmpB);
+    this.trail.update(dt, trailOn && !hideMelee, this.tmpA, this.tmpB);
+    if (this.offModel) {
+      this.offBase.getWorldPosition(this.tmpA);
+      this.offTip.getWorldPosition(this.tmpB);
+      this.trail2.update(dt, trailOn && !hideMelee, this.tmpA, this.tmpB);
+    } else {
+      this.trail2.update(dt, false, this.tmpA, this.tmpB);
+    }
+  }
+
+  /** Grundhaltung der Arme ohne laufenden Angriff (Laufen, Aufladen, Zielen). */
+  private basePose(t: number, sw: number, speedFactor: number): Pose {
+    const sf = Math.min(1, speedFactor);
+    const PI = Math.PI;
+    const p: Pose = {
+      ax: -0.15 + sw * 0.42 * sf,
+      ay: 0,
+      az: 0.1,
+      f: -0.3 - Math.max(0, sw) * 0.5 * sf,
+      wx: PI / 2,
+      wz: 0,
+      lax: -sw * 0.5 * sf,
+      lay: 0,
+      laz: -0.1,
+      lf: -0.25 - Math.max(0, -sw) * 0.5 * sf,
+      lwx: PI / 2,
+      twist: 0,
+      lean: 0,
+      hop: 0,
+    };
+    const m = this.meleeDef.melee!;
+    const twoHanded = TWO_HANDED.has(this.meleeDef.id);
+    if (twoHanded) {
+      // Waffe schräg vor dem Körper getragen
+      p.ax = -0.55 + sw * 0.12 * sf;
+      p.f = -1.0;
+      p.wx = PI / 2 + 0.5;
+      p.lax = -0.6;
+      p.lay = 0.65;
+      p.lf = -1.1;
+    } else if (this.offModel) {
+      p.lf = -0.9;
+      p.f = -0.8;
+    }
+
+    if (this.swordCharging) {
+      const c = this.swordCharge;
+      const j = Math.sin(t * 28) * 0.03 * c;
+      if (m.heavy === 'whirl' || m.heavy === 'reap' || m.heavy === 'chainwhirl' || m.heavy === 'cyclone') {
+        Object.assign(p, { ax: -1.2 + j, ay: 1.3, az: 0.3, f: -0.3, wx: PI - 0.2, twist: 0.6 * c, lean: 0.1, hop: -0.06 * c });
+      } else if (m.heavy === 'lunge' || m.heavy === 'flurry' || m.heavy === 'iai') {
+        Object.assign(p, { ax: 0.3 + j, ay: -0.2, az: 0.15, f: -1.5, wx: PI, twist: -0.35 * c, lean: 0.2 * c, hop: -0.1 * c });
+      } else {
+        Object.assign(p, { ax: -2.7 - 0.3 * c + j, ay: 0.1, az: 0.15, f: -0.5, wx: PI - 0.2, lean: -0.15 * c });
+      }
+      if (twoHanded) Object.assign(p, { lax: p.ax, lay: p.ay + 0.4, laz: -0.1, lf: p.f - 0.35 });
+    }
+
+    const r = this.rangedDef.ranged!;
+    const pitch = this.aimPitch;
+    if (this.bowDrawing) {
+      const c = this.bowCharge;
+      if (r.pose === 'bow') {
+        Object.assign(p, { lax: -1.42 - pitch, lay: 0, laz: 0.3, lf: -0.1, ax: -1.3 - pitch * 0.9 + c * 0.3, ay: 0, az: -0.55 - c * 0.1, f: -1.1 - c * 0.5 });
+      } else if (r.pose === 'crossbow') {
+        Object.assign(p, { lax: -1.45 - pitch, lay: 0, laz: 0.25, lf: -0.25, ax: -1.35 - pitch + this.kick * 0.2, ay: -0.2, az: -0.45, f: -0.45 });
+      } else if (r.pose === 'staff') {
+        Object.assign(p, { lax: -1.05 - pitch * 0.8, lay: 0, laz: 0.15, lf: -0.45, ax: -1.45 - pitch + this.kick * 0.35, ay: -0.25, az: -0.1, f: -0.15 - this.kick * 0.4, twist: -0.12 });
+      } else {
+        Object.assign(p, { ax: -2.7 - c * 0.3, ay: 0.25, az: 0.35, f: -1.1, lax: -1.35 - pitch, lay: 0, laz: 0.2, lf: -0.1, twist: 0.35 + 0.15 * c });
+      }
+    }
+    if (this.throwT >= 0) {
+      const u = easeOutCubic(Math.min(1, this.throwT / 0.2));
+      Object.assign(p, { ax: lerp(-2.9, -0.5, u), ay: lerp(0.25, -0.3, u), az: 0.2, f: lerp(-1.1, 0, u), twist: lerp(0.45, -0.35, u), lean: 0.15 * u });
+    }
+    return p;
+  }
+
+  /** Pose eines laufenden Angriffs über Schlüsselposen (Ausholen → Schlag → Nachschwung). */
+  private attackPose(a: Attack, base: Pose): { pose: Pose; trail: boolean } {
+    const PI = Math.PI;
+    const p = Math.min(1, a.t / a.dur);
+    const s = a.side;
+    const twoHanded = TWO_HANDED.has(this.meleeDef.id);
+    let keys: Key[];
+    let trail: [number, number] = [0, 1];
+
+    if (!a.heavy) {
+      if (a.style === 'slash' && a.step === 2) {
+        keys = [
+          { t: 0.3, p: { ax: -2.9, ay: 0.35, az: 0.35, f: -0.9, wx: PI - 0.2, twist: 0.35, lean: -0.18, hop: 0.06 } },
+          { t: 0.56, snap: true, p: { ax: -0.55, ay: -0.45, az: 0, f: -0.1, wx: PI - 0.4, twist: -0.3, lean: 0.3, hop: 0 } },
+        ];
+      } else if (a.style === 'slash') {
+        keys = [
+          { t: 0.28, p: { ax: -1.25, ay: s * 1.5, az: 0.2, f: -0.7, wx: PI - 0.35, twist: s * 0.55, lean: -0.05 } },
+          { t: 0.52, snap: true, p: { ax: -1.4, ay: -s * 1.35, az: 0.1, f: -0.05, wx: PI - 0.15, twist: -s * 0.45, lean: 0.12 } },
+        ];
+      } else if (a.style === 'thrust') {
+        keys = [
+          { t: 0.34, p: { ax: 0.35, ay: 0.15, az: 0.15, f: -1.75, wx: PI, twist: 0.35, lean: -0.05 } },
+          { t: 0.5, snap: true, p: { ax: -1.5, ay: -0.1, az: 0.05, f: -0.05, wx: PI, twist: -0.25, lean: 0.2 } },
+          { t: 0.7, p: { ax: -1.45, ay: -0.1, az: 0.05, f: -0.1, wx: PI, twist: -0.2, lean: 0.15 } },
+        ];
+      } else if (a.style === 'smash') {
+        keys = [
+          { t: 0.4, p: { ax: -3.0, ay: 0.1, az: 0.1, f: -0.5, wx: PI - 0.2, twist: 0.15, lean: -0.25, hop: 0.1 } },
+          { t: 0.58, snap: true, p: { ax: -0.7, ay: -0.05, az: 0, f: 0, wx: PI - 0.6, twist: 0, lean: 0.38, hop: 0 } },
+          { t: 0.75, p: { ax: -0.75, ay: -0.05, az: 0, f: -0.05, wx: PI - 0.6, lean: 0.32 } },
+        ];
+      } else if (a.style === 'sweep') {
+        keys = [
+          { t: 0.3, p: { ax: -1.0, ay: s * 2.0, az: 0.3, f: -0.4, wx: PI - 0.25, twist: s * 0.75 } },
+          { t: 0.55, snap: true, p: { ax: -1.1, ay: -s * 2.1, az: 0.1, f: -0.1, wx: PI - 0.3, twist: -s * 0.7, lean: 0.15 } },
+        ];
+      } else {
+        // Zwillingsdolche: abwechselnd rechts / links zustechen
+        const guardR = { ax: -0.9, ay: -0.2, f: -1.3, wx: PI / 2 + 0.4 };
+        const guardL = { lax: -0.9, lay: 0.2, lf: -1.3, lwx: PI / 2 + 0.4 };
+        keys =
+          s > 0
+            ? [
+                { t: 0.3, p: { ...guardL, ax: 0.2, ay: 0.1, f: -1.6, wx: PI, twist: 0.3 } },
+                { t: 0.48, snap: true, p: { ...guardL, ax: -1.5, ay: -0.2, f: -0.05, wx: PI, twist: -0.3, lean: 0.15 } },
+              ]
+            : [
+                { t: 0.3, p: { ...guardR, lax: 0.2, lay: -0.1, lf: -1.6, lwx: PI, twist: -0.3 } },
+                { t: 0.48, snap: true, p: { ...guardR, lax: -1.5, lay: 0.2, lf: -0.05, lwx: PI, twist: 0.3, lean: 0.15 } },
+              ];
+      }
+      trail = [keys[0].t - 0.04, keys[1].t + 0.14];
+    } else {
+      switch (a.kind) {
+        case 'whirl':
+        case 'reap':
+        case 'chainwhirl':
+        case 'cyclone': {
+          const out = { ax: -1.45, ay: 1.1, az: 0.35, f: -0.1, wx: PI - 0.2, lean: 0.05, hop: -0.05 };
+          keys = [
+            { t: 0.12, p: out },
+            { t: a.kind === 'cyclone' ? 0.92 : 0.82, p: out },
+          ];
+          trail = [0.1, a.kind === 'cyclone' ? 0.95 : 0.88];
+          break;
+        }
+        case 'slam': {
+          const up = { ax: -3.05, ay: 0.1, az: 0.15, f: -0.4, wx: PI - 0.15, lean: -0.3 };
+          keys = [
+            { t: 0.3, p: { ...up, hop: 1.1 } },
+            { t: 0.5, p: { ...up, hop: 0.85 } },
+            { t: 0.6, snap: true, p: { ax: -0.6, ay: 0, az: 0, f: 0, wx: PI - 0.7, lean: 0.45, hop: -0.15 } },
+            { t: 0.8, p: { ax: -0.65, ay: 0, az: 0, f: -0.05, wx: PI - 0.7, lean: 0.35, hop: -0.1 } },
+          ];
+          trail = [0.45, 0.72];
+          break;
+        }
+        case 'lunge': {
+          const strike = { ax: -1.55, ay: -0.1, az: 0.05, f: -0.02, wx: PI, twist: -0.3, lean: 0.32 };
+          keys = [
+            { t: 0.1, p: { ax: 0.35, ay: 0.15, az: 0.15, f: -1.75, wx: PI, twist: 0.35, lean: 0.1, hop: -0.08 } },
+            { t: 0.2, snap: true, p: strike },
+            { t: 0.75, p: strike },
+          ];
+          trail = [0.12, 0.8];
+          break;
+        }
+        case 'flurry': {
+          // sechs schnelle Einzelstöße
+          const n = a.hits.length;
+          const i = Math.min(n - 1, Math.floor((p - 0.05) / (0.65 / n)));
+          const u = clamp(((p - 0.05) % (0.65 / n)) / (0.65 / n), 0, 1);
+          const right = this.offModel ? i % 2 === 0 : true;
+          const k = u < 0.4 ? smooth(u / 0.4) : 1 - smooth((u - 0.4) / 0.6) * 0.6;
+          const pull = { ax: 0.2, f: -1.6 };
+          const hit = { ax: -1.5 + (i % 3) * 0.15, f: -0.05 };
+          const out: Partial<Pose> = right
+            ? { ax: lerp(pull.ax, hit.ax, k), ay: (i % 2 ? 0.25 : -0.25) * k, f: lerp(pull.f, hit.f, k), wx: PI, twist: lerp(0.2, -0.3, k), lean: 0.15 }
+            : { lax: lerp(pull.ax, hit.ax, k), lay: 0.2 * k, lf: lerp(pull.f, hit.f, k), lwx: PI, twist: lerp(-0.2, 0.3, k), lean: 0.15 };
+          if (p < 0.05 || p > 0.75) {
+            const w = p < 0.05 ? p / 0.05 : 1 - (p - 0.75) / 0.25;
+            return { pose: mix(base, { ...base, ...out }, smooth(clamp(w, 0, 1))), trail: true };
+          }
+          return { pose: { ...base, ...out }, trail: true };
+        }
+        case 'iai': {
+          const done = { ax: -1.4, ay: 1.7, az: 0.3, f: -0.05, wx: PI - 0.2, twist: 0.7, lean: 0.1, hop: 0 };
+          keys = [
+            { t: 0.25, p: { ax: 0.4, ay: -0.9, az: 0.1, f: -0.4, wx: PI - 0.2, twist: -0.6, lean: 0.35, hop: -0.22 } },
+            { t: 0.34, snap: true, p: done },
+            { t: 0.72, p: done },
+          ];
+          trail = [0.25, 0.6];
+          break;
+        }
+        case 'storm': {
+          const up = { ax: -3.05, ay: 0.05, az: 0.15, f: -0.05, wx: PI, lean: -0.15, hop: 0.05 };
+          keys = [
+            { t: 0.35, p: up },
+            { t: 0.8, p: up },
+          ];
+          trail = [0.15, 0.45];
+          break;
+        }
+        default: {
+          // firewave / frostnova: hochreißen und in den Boden rammen
+          const down = { ax: -0.35, ay: 0, az: 0.05, f: -0.35, wx: PI + 0.1, lean: 0.5, hop: -0.2 };
+          keys = [
+            { t: 0.3, p: { ax: -3.0, ay: 0, az: 0.1, f: -0.2, wx: PI, lean: -0.2, hop: 0.12 } },
+            { t: 0.43, snap: true, p: down },
+            { t: 0.72, p: down },
+          ];
+          trail = [0.28, 0.5];
+        }
+      }
+    }
+
+    // Schlüsselposen auswerten
+    const all: Key[] = [{ t: 0, p: {} }, ...keys, { t: 1, p: {} }];
+    let i = 0;
+    while (i < all.length - 2 && p > all[i + 1].t) i++;
+    const k0 = all[i];
+    const k1 = all[i + 1];
+    const u = clamp((p - k0.t) / Math.max(0.0001, k1.t - k0.t), 0, 1);
+    const e = k1.snap ? 1 - Math.pow(1 - u, 4) : smooth(u);
+    const p0 = { ...base, ...k0.p };
+    const p1 = { ...base, ...k1.p };
+    const out = mix(p0, p1, e);
+    if (twoHanded && a.style !== 'dual') {
+      out.lax = out.ax * 0.95;
+      out.lay = out.ay + 0.35;
+      out.laz = -0.1;
+      out.lf = out.f - 0.3;
+    }
+    return { pose: out, trail: p >= trail[0] && p <= trail[1] };
+  }
+
+  /** Umhang-Stoff: flattert mit der Geschwindigkeit, wellt sich im Wind. */
+  private animateCape(t: number, speedFactor: number, dashing: boolean): void {
+    const pos = this.capeMesh.geometry.attributes.position as THREE.BufferAttribute;
+    const arr = pos.array as Float32Array;
+    const base = this.capeBase;
+    const lift = Math.min(1.3, speedFactor) * 0.5 + (dashing ? 0.4 : 0);
+    for (let i = 0; i < pos.count; i++) {
+      const x = base[i * 3];
+      const y = base[i * 3 + 1];
+      const z = base[i * 3 + 2];
+      const k = Math.min(1, -y / 1.12);
+      const k2 = k * k;
+      const wave = Math.sin(t * (4 + speedFactor * 5) - k * 5 + x * 4) * (0.025 + speedFactor * 0.04) * k;
+      arr[i * 3] = x + Math.sin(t * 3 + k * 3) * 0.015 * k;
+      arr[i * 3 + 1] = y + k2 * lift * 0.25;
+      arr[i * 3 + 2] = z - k2 * lift * 0.55 + wave;
+    }
+    pos.needsUpdate = true;
+    this.capeMesh.geometry.computeVertexNormals();
+  }
+}

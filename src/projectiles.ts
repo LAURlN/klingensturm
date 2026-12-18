@@ -1,0 +1,646 @@
+import * as THREE from 'three';
+import type { Enemy } from './enemies';
+import type { Game } from './game';
+import { clamp } from './math';
+import type { OnHit, ProjKind } from './weapons';
+
+const Z_AXIS = new THREE.Vector3(0, 0, 1);
+
+export interface ShotOpts {
+  kind: ProjKind;
+  origin: THREE.Vector3;
+  dir: THREE.Vector3;
+  speed: number;
+  dmg: number;
+  crit: boolean;
+  pierce: number;
+  knock: number;
+  color: number;
+  charged: boolean;
+  gravity?: number;
+  explode?: number;
+  bounce?: number;
+  homing?: number;
+  returns?: boolean;
+  onHit?: OnHit;
+  life?: number;
+}
+
+interface Shot {
+  active: boolean;
+  kind: ProjKind;
+  group: THREE.Group;
+  spinner: THREE.Object3D;
+  glow: THREE.Sprite;
+  pos: THREE.Vector3;
+  prev: THREE.Vector3;
+  vel: THREE.Vector3;
+  speed: number;
+  life: number;
+  dmg: number;
+  crit: boolean;
+  pierce: number;
+  knock: number;
+  gravity: number;
+  explode: number;
+  bounce: number;
+  homing: number;
+  returns: boolean;
+  returning: boolean;
+  onHit?: OnHit;
+  charged: boolean;
+  color: number;
+  radius: number;
+  fxT: number;
+  hit: Set<number>;
+}
+
+interface EnemyShot {
+  active: boolean;
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  glow: THREE.Sprite;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  life: number;
+  dmg: number;
+  radius: number;
+  color: number;
+}
+
+function closestOnSegment(
+  ax: number,
+  ay: number,
+  az: number,
+  bx: number,
+  by: number,
+  bz: number,
+  cx: number,
+  cy: number,
+  cz: number,
+): { t: number; d2: number } {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const abz = bz - az;
+  const len2 = abx * abx + aby * aby + abz * abz || 0.0001;
+  const t = clamp(((cx - ax) * abx + (cy - ay) * aby + (cz - az) * abz) / len2, 0, 1);
+  const qx = ax + abx * t - cx;
+  const qy = ay + aby * t - cy;
+  const qz = az + abz * t - cz;
+  return { t, d2: qx * qx + qy * qy + qz * qz };
+}
+
+const HIT_RADIUS: Record<ProjKind, number> = {
+  arrow: 0.28,
+  bolt: 0.3,
+  axe: 0.45,
+  fireball: 0.45,
+  shard: 0.25,
+  lance: 0.6,
+  javelin: 0.4,
+  chakram: 0.55,
+  skull: 0.4,
+  crystal: 0.22,
+  lightning: 0,
+  firewave: 1.5,
+};
+
+const basic = (c: number, k = 1.6) => new THREE.MeshBasicMaterial({ color: new THREE.Color(c).multiplyScalar(k) });
+
+export class ProjectileManager {
+  private shots: Shot[] = [];
+  private enemyShots: EnemyShot[] = [];
+  private tmpDir = new THREE.Vector3();
+  private tmpPoint = new THREE.Vector3();
+  private tmpV = new THREE.Vector3();
+
+  constructor(
+    private scene: THREE.Scene,
+    private glowTex: THREE.Texture,
+  ) {}
+
+  // ------------------------------------------------------- Visuals
+  private buildVisual(kind: ProjKind): { group: THREE.Group; spinner: THREE.Object3D; glow: THREE.Sprite } {
+    const group = new THREE.Group();
+    const spinner = new THREE.Group();
+    group.add(spinner);
+    const add = (geo: THREE.BufferGeometry, mat: THREE.Material, z = 0, rx = Math.PI / 2) => {
+      const m = new THREE.Mesh(geo, mat);
+      m.rotation.x = rx;
+      m.position.z = z;
+      spinner.add(m);
+      return m;
+    };
+    switch (kind) {
+      case 'arrow': {
+        add(new THREE.CylinderGeometry(0.024, 0.024, 1.15, 5), basic(0xd8e6ea, 1));
+        add(new THREE.ConeGeometry(0.06, 0.22, 5), basic(0xf4fbff, 1.2), 0.68);
+        for (let i = 0; i < 3; i++) {
+          const f = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.012, 0.26), basic(0x6fe7c8, 1.2));
+          f.position.z = -0.45;
+          f.rotation.z = (i / 3) * Math.PI;
+          spinner.add(f);
+        }
+        break;
+      }
+      case 'bolt': {
+        add(new THREE.CylinderGeometry(0.035, 0.035, 0.75, 6), basic(0x6a4a30, 1));
+        add(new THREE.ConeGeometry(0.075, 0.2, 4), basic(0xdfe8ee, 1.3), 0.45);
+        for (let i = 0; i < 2; i++) {
+          const f = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.012, 0.16), basic(0xffe2a0, 1));
+          f.position.z = -0.3;
+          f.rotation.z = (i / 2) * Math.PI;
+          spinner.add(f);
+        }
+        break;
+      }
+      case 'axe': {
+        const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.028, 0.5, 6), basic(0x5a3a22, 1));
+        const head = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.2, 0.22), basic(0xd8e0e8, 1.4));
+        head.position.set(0, 0.2, 0.09);
+        spinner.add(handle, head);
+        break;
+      }
+      case 'javelin': {
+        add(new THREE.CylinderGeometry(0.025, 0.025, 1.7, 6), basic(0x8a6a40, 1));
+        add(new THREE.ConeGeometry(0.07, 0.32, 4), basic(0xffd27a, 3), 0.95);
+        break;
+      }
+      case 'fireball': {
+        spinner.add(new THREE.Mesh(new THREE.IcosahedronGeometry(0.22, 1), basic(0xff8a2a, 3)));
+        spinner.add(new THREE.Mesh(new THREE.IcosahedronGeometry(0.13, 1), basic(0xffe0a0, 4)));
+        break;
+      }
+      case 'shard':
+      case 'lance': {
+        const m = new THREE.Mesh(new THREE.OctahedronGeometry(0.1), basic(0xa8f0ff, 2.4));
+        m.scale.set(kind === 'lance' ? 2 : 0.8, kind === 'lance' ? 2 : 0.8, kind === 'lance' ? 9 : 3.2);
+        spinner.add(m);
+        break;
+      }
+      case 'crystal': {
+        const m = new THREE.Mesh(new THREE.OctahedronGeometry(0.07), basic(0xff7ae0, 3));
+        m.scale.set(0.8, 0.8, 2.6);
+        spinner.add(m);
+        break;
+      }
+      case 'chakram': {
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(0.28, 0.035, 6, 28), basic(0xd8e8f0, 1.5));
+        ring.rotation.x = Math.PI / 2;
+        const inner = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.02, 5, 24), basic(0x9fe8ff, 3));
+        inner.rotation.x = Math.PI / 2;
+        spinner.add(ring, inner);
+        for (let i = 0; i < 6; i++) {
+          const a = (i / 6) * Math.PI * 2;
+          const sp = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.16, 4), basic(0xd8e8f0, 1.5));
+          sp.position.set(Math.cos(a) * 0.33, 0, Math.sin(a) * 0.33);
+          sp.rotation.set(0, -a, -Math.PI / 2);
+          spinner.add(sp);
+        }
+        break;
+      }
+      case 'skull': {
+        const sk = new THREE.Mesh(new THREE.SphereGeometry(0.17, 12, 10), basic(0xd8d0b8, 1.1));
+        sk.scale.set(1, 1, 1.15);
+        spinner.add(sk);
+        for (const x of [-0.06, 0.06]) {
+          const e = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), basic(0x7dff9a, 5));
+          e.position.set(x, 0.03, 0.16);
+          spinner.add(e);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    const glow = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: this.glowTex,
+        color: 0xffffff,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        transparent: true,
+        opacity: 0.5,
+      }),
+    );
+    group.add(glow);
+    group.visible = false;
+    this.scene.add(group);
+    return { group, spinner, glow };
+  }
+
+  // ------------------------------------------------------- Spieler-Schüsse
+  spawnShot(o: ShotOpts): void {
+    let s = this.shots.find((x) => !x.active && x.kind === o.kind);
+    if (!s) {
+      const v = this.buildVisual(o.kind);
+      s = {
+        active: false,
+        kind: o.kind,
+        ...v,
+        pos: new THREE.Vector3(),
+        prev: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        speed: 0,
+        life: 0,
+        dmg: 0,
+        crit: false,
+        pierce: 0,
+        knock: 0,
+        gravity: 0,
+        explode: 0,
+        bounce: 0,
+        homing: 0,
+        returns: false,
+        returning: false,
+        charged: false,
+        color: 0xffffff,
+        radius: 0.3,
+        fxT: 0,
+        hit: new Set<number>(),
+      };
+      this.shots.push(s);
+    }
+    s.active = true;
+    s.pos.copy(o.origin);
+    s.prev.copy(o.origin);
+    s.vel.copy(o.dir).normalize().multiplyScalar(o.speed);
+    s.speed = o.speed;
+    s.life = o.life ?? (o.kind === 'firewave' ? 0.9 : o.kind === 'skull' ? 4 : 2.6);
+    s.dmg = o.dmg;
+    s.crit = o.crit;
+    s.pierce = o.pierce;
+    s.knock = o.knock;
+    s.gravity = o.gravity ?? 0;
+    s.explode = o.explode ?? 0;
+    s.bounce = o.bounce ?? 0;
+    s.homing = o.homing ?? 0;
+    s.returns = o.returns ?? false;
+    s.returning = false;
+    s.onHit = o.onHit;
+    s.charged = o.charged;
+    s.color = o.color;
+    s.radius = HIT_RADIUS[o.kind] * (o.charged && o.kind !== 'lance' ? 1.25 : 1);
+    s.fxT = 0;
+    s.hit.clear();
+    const gm = s.glow.material as THREE.SpriteMaterial;
+    gm.color.setHex(o.color);
+    const big = o.kind === 'fireball' || o.kind === 'firewave' ? 2.4 : o.kind === 'lance' || o.kind === 'javelin' ? 1.6 : 0.9;
+    s.glow.scale.setScalar(big * (o.charged ? 1.5 : 1));
+    gm.opacity = o.charged ? 0.85 : 0.5;
+    s.spinner.scale.setScalar(o.charged && o.kind !== 'lance' ? 1.35 : 1);
+    s.spinner.rotation.set(0, 0, 0);
+    s.group.visible = true;
+    s.group.position.copy(o.origin);
+    this.tmpDir.copy(o.dir).normalize();
+    s.group.quaternion.setFromUnitVectors(Z_AXIS, this.tmpDir);
+  }
+
+  /** Flächenschaden (Explosionen, Bodenwellen). */
+  explodeAt(game: Game, p: THREE.Vector3, radius: number, dmg: number, color: number, onHit?: OnHit, skip?: Set<number>): void {
+    let n = 0;
+    for (const e of game.enemies.list) {
+      if (e.dead || (skip && skip.has(e.id))) continue;
+      const dx = e.pos.x - p.x;
+      const dz = e.pos.z - p.z;
+      const d = Math.hypot(dx, dz);
+      if (d - e.radius > radius) continue;
+      const fall = 1 - clamp(d / (radius + e.radius), 0, 1) * 0.45;
+      const nx = dx / (d || 1);
+      const nz = dz / (d || 1);
+      game.damageEnemy(e, dmg * fall, false, nx, nz, 9, 'bow');
+      if (onHit) game.applyOnHit(e, onHit, dmg * fall);
+      n++;
+    }
+    game.effects.ring(p, color, 0.3, radius, 0.45, 0.95, true);
+    game.effects.ring(p, 0xffffff, 0.2, radius * 0.6, 0.3, 0.6, true);
+    game.effects.burst(new THREE.Vector3(p.x, p.y + 0.4, p.z), color, 18 + Math.round(radius * 4), 3 + radius * 1.6, {
+      up: 0.9,
+      life: 0.55,
+      size: 0.17,
+      gravity: 6,
+    });
+    game.shake(0.15 + radius * 0.06);
+    game.audio.bossSlam();
+    if (n > 0) game.ui.hitmark();
+  }
+
+  /** Kettenblitz: trifft `first` (oder den Punkt) und springt dann weiter. */
+  chainLightning(
+    game: Game,
+    from: THREE.Vector3,
+    first: Enemy | null,
+    to: THREE.Vector3,
+    dmg: number,
+    chains: number,
+    crit: boolean,
+    color = 0x7fd0ff,
+    onHit?: OnHit,
+    exclude?: number,
+  ): void {
+    const hit = new Set<number>();
+    if (exclude !== undefined) hit.add(exclude);
+    let cur = first;
+    let src = from.clone();
+    if (!cur) {
+      game.effects.bolt(src, to, color, 0.07);
+      game.effects.burst(to, color, 6, 3, { up: 0.6, life: 0.3, size: 0.1 });
+      return;
+    }
+    let jumps = chains;
+    let d = dmg;
+    while (cur) {
+      const target = new THREE.Vector3(cur.pos.x, cur.pos.y + cur.height * 0.55, cur.pos.z);
+      game.effects.bolt(src, target, color, 0.07);
+      hit.add(cur.id);
+      const dx = cur.pos.x - src.x;
+      const dz = cur.pos.z - src.z;
+      const l = Math.hypot(dx, dz) || 1;
+      game.damageEnemy(cur, d, crit, dx / l, dz / l, 3, 'bow');
+      if (onHit) game.applyOnHit(cur, { ...onHit, chain: 0 }, d);
+      game.applySlow(cur, 0.3, 0.5);
+      game.effects.burst(target, color, 6, 3, { up: 0.5, life: 0.3, size: 0.1 });
+      if (jumps-- <= 0) break;
+      src = target;
+      d *= 0.85;
+      let best: Enemy | null = null;
+      let bd = 8 * 8;
+      for (const e of game.enemies.list) {
+        if (e.dead || hit.has(e.id)) continue;
+        const ex = e.pos.x - cur.pos.x;
+        const ez = e.pos.z - cur.pos.z;
+        const dd = ex * ex + ez * ez;
+        if (dd < bd) {
+          bd = dd;
+          best = e;
+        }
+      }
+      cur = best;
+    }
+    game.audio.arrowHit();
+  }
+
+  private nearestEnemy(game: Game, p: THREE.Vector3, maxD: number, skip?: Set<number>, ahead?: THREE.Vector3): Enemy | null {
+    let best: Enemy | null = null;
+    let bd = maxD * maxD;
+    for (const e of game.enemies.list) {
+      if (e.dead || (skip && skip.has(e.id))) continue;
+      const dx = e.pos.x - p.x;
+      const dz = e.pos.z - p.z;
+      if (ahead && dx * ahead.x + dz * ahead.z < 0) continue;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bd) {
+        bd = d2;
+        best = e;
+      }
+    }
+    return best;
+  }
+
+  private deactivate(s: Shot): void {
+    s.active = false;
+    s.group.visible = false;
+  }
+
+  private impact(game: Game, s: Shot, p: THREE.Vector3): void {
+    if (s.explode > 0) {
+      this.explodeAt(game, p, s.explode, s.dmg * 0.8, s.color, s.onHit, s.hit);
+    } else {
+      game.effects.burst(p, s.color, 5, 2.5, { up: 1, life: 0.3, size: 0.1, gravity: 10 });
+    }
+  }
+
+  private updateShots(dt: number, game: Game): void {
+    const player = game.player;
+    for (const s of this.shots) {
+      if (!s.active) continue;
+      s.prev.copy(s.pos);
+
+      // Steuerung: Rückkehr, Zielsuche
+      if (s.returning) {
+        this.tmpV.set(player.pos.x - s.pos.x, player.pos.y + 1.3 - s.pos.y, player.pos.z - s.pos.z);
+        const d = this.tmpV.length();
+        if (d < 1.1) {
+          this.deactivate(s);
+          continue;
+        }
+        s.vel.lerp(this.tmpV.multiplyScalar((s.speed * 1.3) / d), Math.min(1, dt * 8));
+      } else if (s.homing > 0) {
+        this.tmpDir.copy(s.vel).normalize();
+        const t = this.nearestEnemy(game, s.pos, 26, s.hit, this.tmpDir);
+        if (t) {
+          this.tmpV.set(t.pos.x - s.pos.x, t.pos.y + t.height * 0.55 - s.pos.y, t.pos.z - s.pos.z).normalize().multiplyScalar(s.speed);
+          s.vel.lerp(this.tmpV, Math.min(1, dt * s.homing));
+          s.vel.setLength(s.speed);
+        }
+      }
+      s.vel.y -= s.gravity * dt;
+      s.pos.addScaledVector(s.vel, dt);
+      s.life -= dt;
+      if (s.life <= 0) {
+        if (s.returns && !s.returning) {
+          s.returning = true;
+          s.life = 3;
+        } else {
+          if (s.explode > 0) this.impact(game, s, s.pos);
+          this.deactivate(s);
+          continue;
+        }
+      }
+
+      // Boden
+      const ground = game.world.heightAt(s.pos.x, s.pos.z);
+      if (s.kind === 'firewave') {
+        s.pos.y = ground + 0.35;
+      } else if (s.kind === 'chakram' && s.pos.y < ground + 0.6) {
+        s.pos.y = ground + 0.6;
+        s.vel.y = Math.abs(s.vel.y) * 0.3;
+      } else if (s.pos.y < ground + 0.05) {
+        this.impact(game, s, s.pos);
+        this.deactivate(s);
+        continue;
+      }
+
+      // Treffer
+      let guard = 0;
+      while (s.active && guard++ < 10) {
+        let best: { e: Enemy; t: number } | null = null;
+        for (const e of game.enemies.list) {
+          if (e.dead || s.hit.has(e.id)) continue;
+          const cy = e.pos.y + e.height * 0.52;
+          const rr = Math.max(e.radius * 0.9, 0.55) + s.radius;
+          const c = closestOnSegment(s.prev.x, s.prev.y, s.prev.z, s.pos.x, s.pos.y, s.pos.z, e.pos.x, cy, e.pos.z);
+          if (c.d2 <= rr * rr && (!best || c.t < best.t)) best = { e, t: c.t };
+        }
+        if (!best) break;
+        const e = best.e;
+        s.hit.add(e.id);
+        const len = Math.hypot(s.vel.x, s.vel.z) || 1;
+        const nx = s.vel.x / len;
+        const nz = s.vel.z / len;
+        this.tmpPoint.lerpVectors(s.prev, s.pos, best.t);
+        game.damageEnemy(e, s.dmg, s.crit, nx, nz, s.knock, 'bow');
+        if (s.onHit) game.applyOnHit(e, s.onHit, s.dmg);
+        game.effects.burst(this.tmpPoint, s.color, 7, 5, { up: 0.5, life: 0.35, size: 0.12, dir: new THREE.Vector3(-nx, 0.3, -nz), spread: 0.9 });
+        game.audio.arrowHit();
+        game.ui.hitmark();
+        if (s.explode > 0 && s.pierce <= 0 && s.bounce <= 0) {
+          this.impact(game, s, this.tmpPoint);
+          this.deactivate(s);
+          break;
+        }
+        if (s.bounce > 0) {
+          s.bounce--;
+          const next = this.nearestEnemy(game, e.pos, 12, s.hit);
+          if (next) {
+            this.tmpV.set(next.pos.x - s.pos.x, next.pos.y + next.height * 0.5 - s.pos.y, next.pos.z - s.pos.z).normalize();
+            s.vel.copy(this.tmpV).multiplyScalar(s.speed);
+            s.life = Math.max(s.life, 1.2);
+            break;
+          }
+          s.bounce = 0;
+        }
+        if (s.pierce > 0) {
+          s.pierce--;
+          continue;
+        }
+        if (s.returns) {
+          s.returning = true;
+          s.life = 3;
+          break;
+        }
+        this.deactivate(s);
+        break;
+      }
+      if (!s.active) continue;
+
+      // Darstellung
+      s.group.position.copy(s.pos);
+      if (s.kind !== 'chakram') {
+        this.tmpDir.copy(s.vel).normalize();
+        s.group.quaternion.setFromUnitVectors(Z_AXIS, this.tmpDir);
+      }
+      if (s.kind === 'axe') s.spinner.rotation.x += dt * 20;
+      else if (s.kind === 'chakram') s.spinner.rotation.y += dt * 24;
+      else if (s.kind === 'fireball') s.spinner.rotation.set(s.life * 9, s.life * 7, 0);
+      else if (s.kind === 'shard' || s.kind === 'crystal' || s.kind === 'lance') s.spinner.rotation.z += dt * 10;
+
+      // Partikelschweif
+      s.fxT -= dt;
+      if (s.fxT <= 0) {
+        if (s.kind === 'fireball') {
+          s.fxT = 0.02;
+          game.effects.burst(s.pos, s.charged ? 0xffb04a : 0xff6a1a, 2, 1.2, { up: 0.6, life: 0.35, size: s.charged ? 0.22 : 0.15, gravity: -2, drag: 2 });
+        } else if (s.kind === 'firewave') {
+          s.fxT = 0.016;
+          game.effects.burst(s.pos, Math.random() < 0.5 ? 0xff5a1a : 0xffb04a, 5, 2.2, { up: 1.6, life: 0.45, size: 0.22, gravity: -4, drag: 2 });
+        } else if (s.kind === 'skull') {
+          s.fxT = 0.04;
+          game.effects.burst(s.pos, 0x7dff9a, 1, 0.6, { up: 0.3, life: 0.4, size: 0.1, gravity: -1, drag: 2 });
+        } else if (s.kind === 'javelin' || s.kind === 'lance' || s.charged) {
+          s.fxT = 0.03;
+          game.effects.burst(s.pos, s.color, 1, 0.5, { up: 0.2, life: 0.3, size: 0.09, gravity: 0, drag: 3 });
+        } else {
+          s.fxT = 1;
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------- Gegner-Projektile
+  spawnEnemyShot(origin: THREE.Vector3, dir: THREE.Vector3, dmg: number, speed: number, color: number, radius: number): void {
+    let s = this.enemyShots.find((x) => !x.active);
+    if (!s) {
+      if (this.enemyShots.length >= 80) s = this.enemyShots[0];
+      else {
+        s = this.createEnemyShot();
+        this.enemyShots.push(s);
+      }
+    }
+    s.active = true;
+    s.pos.copy(origin);
+    s.vel.copy(dir).multiplyScalar(speed);
+    s.life = 5;
+    s.dmg = dmg;
+    s.radius = radius;
+    s.color = color;
+    s.mat.color.setHex(color);
+    (s.glow.material as THREE.SpriteMaterial).color.setHex(color);
+    s.mesh.scale.setScalar(radius * 1.15);
+    s.glow.scale.setScalar(radius * 4.2);
+    s.mesh.position.copy(origin);
+    s.mesh.visible = true;
+  }
+
+  private createEnemyShot(): EnemyShot {
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0xff7a3c,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 10, 8), mat);
+    const glow = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: this.glowTex,
+        color: 0xff7a3c,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        transparent: true,
+        opacity: 0.8,
+      }),
+    );
+    mesh.add(glow);
+    mesh.visible = false;
+    this.scene.add(mesh);
+    return { active: false, mesh, mat, glow, pos: new THREE.Vector3(), vel: new THREE.Vector3(), life: 0, dmg: 0, radius: 0.2, color: 0xff7a3c };
+  }
+
+  private updateEnemyShots(dt: number, game: Game): void {
+    const player = game.player;
+    for (const s of this.enemyShots) {
+      if (!s.active) continue;
+      s.pos.addScaledVector(s.vel, dt);
+      s.life -= dt;
+      if (s.life <= 0) {
+        s.active = false;
+        s.mesh.visible = false;
+        continue;
+      }
+      const ground = game.world.heightAt(s.pos.x, s.pos.z);
+      if (s.pos.y < ground + 0.15) {
+        game.effects.burst(s.pos, s.color, 5, 3, { up: 1, life: 0.3, size: 0.12 });
+        s.active = false;
+        s.mesh.visible = false;
+        continue;
+      }
+      const dx = s.pos.x - player.pos.x;
+      const dy = s.pos.y - (player.pos.y + 1.05);
+      const dz = s.pos.z - player.pos.z;
+      const rr = s.radius + 0.55;
+      if (dx * dx + dy * dy + dz * dz < rr * rr && player.invuln <= 0 && player.dashT <= 0) {
+        player.takeDamage(s.dmg, game);
+        game.effects.burst(s.pos, s.color, 10, 4, { up: 0.6, life: 0.4, size: 0.14 });
+        s.active = false;
+        s.mesh.visible = false;
+        continue;
+      }
+      s.mesh.position.copy(s.pos);
+      s.glow.scale.setScalar(s.radius * 4.2 * (1 + Math.sin(s.life * 22) * 0.12));
+    }
+  }
+
+  update(dt: number, game: Game): void {
+    this.updateShots(dt, game);
+    this.updateEnemyShots(dt, game);
+  }
+
+  clear(): void {
+    for (const s of this.shots) this.deactivate(s);
+    for (const s of this.enemyShots) {
+      s.active = false;
+      s.mesh.visible = false;
+    }
+  }
+}

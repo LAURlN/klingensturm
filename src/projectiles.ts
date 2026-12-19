@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { Enemy } from './enemies';
+import type { Player } from './player';
 import type { Game } from './game';
 import { clamp } from './math';
 import type { OnHit, ProjKind } from './weapons';
@@ -297,7 +298,16 @@ export class ProjectileManager {
   }
 
   /** Flächenschaden (Explosionen, Bodenwellen). */
-  explodeAt(game: Game, p: THREE.Vector3, radius: number, dmg: number, color: number, onHit?: OnHit, skip?: Set<number>): void {
+  explodeAt(
+    game: Game,
+    p: THREE.Vector3,
+    radius: number,
+    dmg: number,
+    color: number,
+    onHit?: OnHit,
+    skip?: Set<number>,
+    kind: 'fire' | 'light' | 'frost' | 'shock' | 'earth' = onHit?.burn ? 'fire' : onHit?.slow ? 'frost' : 'light',
+  ): void {
     let n = 0;
     for (const e of game.enemies.list) {
       if (e.dead || (skip && skip.has(e.id))) continue;
@@ -308,21 +318,17 @@ export class ProjectileManager {
       const fall = 1 - clamp(d / (radius + e.radius), 0, 1) * 0.45;
       const nx = dx / (d || 1);
       const nz = dz / (d || 1);
-      game.damageEnemy(e, dmg * fall, false, nx, nz, 9, 'bow');
+      game.damageEnemy(e, dmg * fall, false, nx, nz, 11, 'bow', { kind: 'blunt', color, launch: radius > 2.4 ? 7 : 4.5, heavy: radius > 2.4, power: 0.9 });
       if (onHit) game.applyOnHit(e, onHit, dmg * fall);
       n++;
     }
-    game.effects.ring(p, color, 0.3, radius, 0.45, 0.95, true);
-    game.effects.ring(p, 0xffffff, 0.2, radius * 0.6, 0.3, 0.6, true);
-    game.effects.burst(new THREE.Vector3(p.x, p.y + 0.4, p.z), color, 18 + Math.round(radius * 4), 3 + radius * 1.6, {
-      up: 0.9,
-      life: 0.55,
-      size: 0.17,
-      gravity: 6,
-    });
-    game.shake(0.15 + radius * 0.06);
-    game.audio.bossSlam();
-    if (n > 0) game.ui.hitmark();
+    game.effects.explosion(p, radius, color, kind);
+    game.shake(0.2 + radius * 0.09);
+    game.audio.explosion(clamp(radius / 3.5, 0.45, 1.2));
+    if (n > 0) {
+      game.ui.hitmark();
+      game.hitStop(Math.min(0.11, 0.04 + n * 0.012));
+    }
   }
 
   /** Kettenblitz: trifft `first` (oder den Punkt) und springt dann weiter. */
@@ -356,7 +362,7 @@ export class ProjectileManager {
       const dx = cur.pos.x - src.x;
       const dz = cur.pos.z - src.z;
       const l = Math.hypot(dx, dz) || 1;
-      game.damageEnemy(cur, d, crit, dx / l, dz / l, 3, 'bow');
+      game.damageEnemy(cur, d, crit, dx / l, dz / l, 3, 'bow', { kind: 'magic', color, power: 0.8 });
       if (onHit) game.applyOnHit(cur, { ...onHit, chain: 0 }, d);
       game.applySlow(cur, 0.3, 0.5);
       game.effects.burst(target, color, 6, 3, { up: 0.5, life: 0.3, size: 0.1 });
@@ -406,7 +412,8 @@ export class ProjectileManager {
     if (s.explode > 0) {
       this.explodeAt(game, p, s.explode, s.dmg * 0.8, s.color, s.onHit, s.hit);
     } else {
-      game.effects.burst(p, s.color, 5, 2.5, { up: 1, life: 0.3, size: 0.1, gravity: 10 });
+      game.effects.sparks(p, 0, 0.8, 0, s.color, 5, 5, 0.9);
+      game.effects.dust(p, 2, 0.25, 0x9a8670, 0.6);
     }
   }
 
@@ -479,11 +486,25 @@ export class ProjectileManager {
         const nx = s.vel.x / len;
         const nz = s.vel.z / len;
         this.tmpPoint.lerpVectors(s.prev, s.pos, best.t);
-        game.damageEnemy(e, s.dmg, s.crit, nx, nz, s.knock, 'bow');
+        const big = s.charged || s.kind === 'javelin' || s.kind === 'lance' || s.kind === 'axe';
+        const magic = s.kind === 'fireball' || s.kind === 'skull' || s.kind === 'crystal' || s.kind === 'shard' || s.kind === 'firewave';
+        game.damageEnemy(e, s.dmg, s.crit, nx, nz, s.knock * (big ? 1.4 : 1), 'bow', {
+          kind: magic ? 'magic' : s.kind === 'axe' || s.kind === 'chakram' ? 'slash' : 'pierce',
+          color: s.color,
+          power: big ? 1.3 : s.kind === 'crystal' ? 0.55 : 0.85,
+          heavy: s.charged,
+          launch: s.charged ? 4 : 0,
+        });
         if (s.onHit) game.applyOnHit(e, s.onHit, s.dmg);
-        game.effects.burst(this.tmpPoint, s.color, 7, 5, { up: 0.5, life: 0.35, size: 0.12, dir: new THREE.Vector3(-nx, 0.3, -nz), spread: 0.9 });
-        game.audio.arrowHit();
+        game.audio.arrowHit(big);
         game.ui.hitmark();
+        if (big) {
+          game.hitStop(s.charged ? 0.1 : 0.055);
+          game.shake(s.charged ? 0.3 : 0.14);
+          game.kick(nx, 0, nz, s.charged ? 1.8 : 0.8);
+        } else if (s.kind === 'arrow') {
+          game.hitStop(0.03);
+        }
         if (s.explode > 0 && s.pierce <= 0 && s.bounce <= 0) {
           this.impact(game, s, this.tmpPoint);
           this.deactivate(s);
@@ -525,26 +546,59 @@ export class ProjectileManager {
       else if (s.kind === 'fireball') s.spinner.rotation.set(s.life * 9, s.life * 7, 0);
       else if (s.kind === 'shard' || s.kind === 'crystal' || s.kind === 'lance') s.spinner.rotation.z += dt * 10;
 
-      // Partikelschweif
-      s.fxT -= dt;
-      if (s.fxT <= 0) {
-        if (s.kind === 'fireball') {
-          s.fxT = 0.02;
-          game.effects.burst(s.pos, s.charged ? 0xffb04a : 0xff6a1a, 2, 1.2, { up: 0.6, life: 0.35, size: s.charged ? 0.22 : 0.15, gravity: -2, drag: 2 });
-        } else if (s.kind === 'firewave') {
-          s.fxT = 0.016;
-          game.effects.burst(s.pos, Math.random() < 0.5 ? 0xff5a1a : 0xffb04a, 5, 2.2, { up: 1.6, life: 0.45, size: 0.22, gravity: -4, drag: 2 });
-        } else if (s.kind === 'skull') {
-          s.fxT = 0.04;
-          game.effects.burst(s.pos, 0x7dff9a, 1, 0.6, { up: 0.3, life: 0.4, size: 0.1, gravity: -1, drag: 2 });
-        } else if (s.kind === 'javelin' || s.kind === 'lance' || s.charged) {
-          s.fxT = 0.03;
-          game.effects.burst(s.pos, s.color, 1, 0.5, { up: 0.2, life: 0.3, size: 0.09, gravity: 0, drag: 3 });
-        } else {
-          s.fxT = 1;
-        }
+      this.emitTrail(dt, game, s);
+    }
+  }
+
+  /** Leuchtschweif: lückenlos entlang der zurückgelegten Strecke. */
+  private emitTrail(dt: number, game: Game, s: Shot): void {
+    const fx = game.effects;
+    const len = s.prev.distanceTo(s.pos);
+    if (len > 0.001) {
+      const thin = s.kind === 'arrow' || s.kind === 'bolt' || s.kind === 'crystal' || s.kind === 'axe' || s.kind === 'chakram';
+      const size = (thin ? 0.17 : 0.34) * (s.charged ? 1.8 : 1) * (s.kind === 'crystal' ? 0.7 : 1);
+      const life = s.charged || !thin ? 0.2 : 0.11;
+      const steps = Math.min(8, Math.ceil(len / (size * 1.4)));
+      for (let i = 0; i < steps; i++) {
+        const k = i / steps;
+        this.tmpV.lerpVectors(s.prev, s.pos, k);
+        fx.glow(this.tmpV.x, this.tmpV.y, this.tmpV.z, s.color, size, life * (0.7 + k * 0.3), s.charged ? 2.6 : 1.7, 0.25, thin && !s.charged ? 0.55 : 0.85);
       }
     }
+    s.fxT -= dt;
+    if (s.fxT > 0) return;
+    if (s.kind === 'fireball') {
+      s.fxT = 0.02;
+      fx.burst(s.pos, s.charged ? 0xffb04a : 0xff6a1a, 2, 1.2, { up: 0.6, life: 0.35, size: s.charged ? 0.22 : 0.15, gravity: -2, drag: 2 });
+      if (s.charged) fx.smoke(s.pos, 1, 0.3, 0x2a1c14, 0.35);
+    } else if (s.kind === 'firewave') {
+      s.fxT = 0.016;
+      fx.burst(s.pos, Math.random() < 0.5 ? 0xff5a1a : 0xffb04a, 5, 2.2, { up: 1.6, life: 0.45, size: 0.22, gravity: -4, drag: 2 });
+      fx.decals.add('scorch', s.pos.x, s.pos.z, 1.5, { color: 0x0a0604, opacity: 0.4, life: 4 });
+      s.fxT = 0.06;
+    } else if (s.kind === 'skull') {
+      s.fxT = 0.04;
+      fx.burst(s.pos, 0x7dff9a, 1, 0.6, { up: 0.3, life: 0.4, size: 0.1, gravity: -1, drag: 2 });
+    } else if (s.kind === 'javelin' || s.kind === 'lance' || s.charged) {
+      s.fxT = 0.03;
+      fx.burst(s.pos, s.color, 2, 1.6, { up: 0.2, life: 0.3, size: 0.09, gravity: 0, drag: 3 });
+    } else {
+      s.fxT = 1;
+    }
+  }
+
+  /** Fliegt gleich ein gegnerisches Geschoss in den Spieler? (perfektes Ausweichen) */
+  threatens(player: Player): boolean {
+    const p = player.pos;
+    for (const s of this.enemyShots) {
+      if (!s.active) continue;
+      const dx = p.x - s.pos.x;
+      const dy = p.y + 1.05 - s.pos.y;
+      const dz = p.z - s.pos.z;
+      if (Math.abs(dy) > 1.6 || dx * dx + dz * dz > 7) continue;
+      if (dx * s.vel.x + dz * s.vel.z > 0) return true;
+    }
+    return false;
   }
 
   // ------------------------------------------------- Gegner-Projektile
@@ -610,7 +664,8 @@ export class ProjectileManager {
       }
       const ground = game.world.heightAt(s.pos.x, s.pos.z);
       if (s.pos.y < ground + 0.15) {
-        game.effects.burst(s.pos, s.color, 5, 3, { up: 1, life: 0.3, size: 0.12 });
+        game.effects.burst(s.pos, s.color, 8, 4, { up: 1, life: 0.3, size: 0.12 });
+        game.effects.decals.add('scorch', s.pos.x, s.pos.z, 1.1, { color: 0x080406, opacity: 0.55, life: 4 });
         s.active = false;
         s.mesh.visible = false;
         continue;
@@ -621,13 +676,15 @@ export class ProjectileManager {
       const rr = s.radius + 0.55;
       if (dx * dx + dy * dy + dz * dz < rr * rr && player.invuln <= 0 && player.dashT <= 0) {
         player.takeDamage(s.dmg, game);
-        game.effects.burst(s.pos, s.color, 10, 4, { up: 0.6, life: 0.4, size: 0.14 });
+        game.effects.explosion(s.pos, 0.9, s.color, 'light');
         s.active = false;
         s.mesh.visible = false;
         continue;
       }
       s.mesh.position.copy(s.pos);
       s.glow.scale.setScalar(s.radius * 4.2 * (1 + Math.sin(s.life * 22) * 0.12));
+      // Schweif, damit man die Flugbahn lesen kann
+      game.effects.glow(s.pos.x, s.pos.y, s.pos.z, s.color, s.radius * 2.2, 0.16, 1.6, 0.3, 0.7);
     }
   }
 

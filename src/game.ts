@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { AudioSys } from './audio';
-import { Effects } from './effects';
+import { CameraRig } from './camera';
+import { Effects, type HitKind } from './effects';
 import { EnemyManager, pickEnemyType, type Enemy, type EnemyType } from './enemies';
 import { Input } from './input';
 import { clamp, damp, pick } from './math';
@@ -9,6 +10,7 @@ import { PostFX } from './postfx';
 import { Player } from './player';
 import { ProjectileManager } from './projectiles';
 import { makeGlowTexture } from './textures';
+import { TimeControl } from './time';
 import { UI } from './ui';
 import { rollUpgrades, type Upgrade } from './upgrades';
 import { rollWeapons, weaponById, type OnHit, type WeaponDef } from './weapons';
@@ -16,6 +18,21 @@ import { World } from './world';
 
 export type GameState = 'menu' | 'playing' | 'paused' | 'levelup' | 'weaponpick' | 'dead';
 type WaveState = 'idle' | 'intermission' | 'spawning' | 'fighting';
+
+/** Wie sich ein Treffer anfühlt und aussieht. */
+export interface HitOpts {
+  kind?: HitKind;
+  color?: number;
+  /** ~0.5 (leicht) bis 1.6 (wuchtig) */
+  power?: number;
+  /** Schwungrichtung bei Hieben: 1 oder -1 */
+  swipe?: number;
+  /** wirft den Gegner in die Luft */
+  launch?: number;
+  heavy?: boolean;
+}
+
+const COMBO_WINDOW = 2.8;
 
 const BOSS_NAMES = [
   'MORVATH, DER ZERFLESCHER',
@@ -58,9 +75,14 @@ export class Game {
   private lookDir = new THREE.Vector3(0, 0, -1);
   private tmpOrbit = new THREE.Vector3();
 
-  private camTarget = new THREE.Vector3(0, 1.55, 0);
-  private shakeAmt = 0;
-  private hitStopT = 0;
+  private camTarget = new THREE.Vector3(0, 2, 0);
+  readonly camRig = new CameraRig();
+  private readonly timeCtl = new TimeControl();
+  private tmpHit = new THREE.Vector3();
+  /** Treffer im laufenden Frame (begrenzt Effekte bei Massentreffern) */
+  private frameHits = 0;
+  private combo = 0;
+  private comboT = 0;
 
   wave = 0;
   kills = 0;
@@ -107,6 +129,7 @@ export class Game {
     this.input = new Input(this.renderer.domElement);
     this.ui = new UI();
     this.effects = new Effects(this.scene);
+    this.effects.onShockwave = (p, strength, size) => this.postfx.shockwave(p, strength, size);
     this.world = new World(this.scene);
     this.player = new Player(this.scene);
     this.enemies = new EnemyManager(this.scene, this.world);
@@ -118,6 +141,8 @@ export class Game {
     this.ui.onStart = () => this.startGame();
     this.ui.onResume = () => this.resume();
     this.ui.onRestart = () => window.location.reload();
+    this.ui.onShakeChange = (v) => (this.camRig.strength = v);
+    this.camRig.strength = this.ui.shakeStrength;
 
     this.input.onLockChange = (locked) => {
       if (locked) {
@@ -216,7 +241,7 @@ export class Game {
     this.state = 'playing';
     this.cameraYaw = 0;
     this.cameraPitch = 0.3;
-    this.camTarget.set(this.player.pos.x, this.player.pos.y + 1.55, this.player.pos.z);
+    this.camTarget.set(this.player.pos.x, this.player.pos.y + 2, this.player.pos.z);
     this.startWave(1);
   }
 
@@ -329,6 +354,10 @@ export class Game {
     this.ui.setCharge('none', 0);
     this.ui.flashHit();
     this.shake(0.8);
+    this.timeCtl.reset();
+    this.timeCtl.slowMo(1.6, 0.25);
+    this.combo = 0;
+    this.ui.setCombo(0, 0);
     this.input.unlock();
   }
 
@@ -470,13 +499,42 @@ export class Game {
     this.projectiles.spawnEnemyShot(origin, dir, dmg, speed, color, radius);
   }
 
-  damageEnemy(e: Enemy, amount: number, crit: boolean, dirX: number, dirZ: number, knockback: number, source: 'sword' | 'bow' | 'dot'): void {
+  damageEnemy(
+    e: Enemy,
+    amount: number,
+    crit: boolean,
+    dirX: number,
+    dirZ: number,
+    knockback: number,
+    source: 'sword' | 'bow' | 'dot',
+    opts: HitOpts = {},
+  ): void {
     if (e.dead) return;
-    e.takeDamage(amount, dirX, dirZ, knockback, this, source !== 'dot');
+    const dot = source === 'dot';
+    // Kontaktpunkt: auf der Seite, von der der Schlag kommt
+    const point = this.tmpHit.set(e.pos.x - dirX * e.radius * 0.55, e.pos.y + e.height * 0.55, e.pos.z - dirZ * e.radius * 0.55);
+    if (!dot) {
+      this.frameHits++;
+      const kind = opts.kind ?? (source === 'bow' ? 'pierce' : 'slash');
+      const power = (opts.power ?? 0.9) * (crit ? 1.25 : 1);
+      const color = opts.color ?? (source === 'bow' ? this.player.rangedDef.color : this.player.meleeDef.color);
+      if (this.frameHits <= 6) {
+        const lead = this.frameHits === 1;
+        this.effects.impact(point, dirX, dirZ, color, lead ? power : power * 0.85, kind, opts.swipe ?? 1, lead);
+        this.effects.ichor(point, dirX, dirZ, e.cfg.ichor, crit || opts.heavy ? 9 : 5);
+      } else if (this.frameHits <= 18) {
+        this.effects.sparks(point, dirX, 0.4, dirZ, color, 4, 9, 0.5);
+      }
+    }
+    e.takeDamage(amount, dirX, dirZ, knockback, this, !dot, { heavy: opts.heavy, launch: opts.launch, crit });
     const top = new THREE.Vector3(e.pos.x, e.pos.y + e.height + 0.25, e.pos.z);
-    this.ui.spawnDamageText(top, String(Math.max(1, Math.round(amount))), crit ? 'crit' : source === 'dot' ? 'dot' : source === 'bow' ? 'arrow' : 'normal');
-    if (crit) {
-      this.effects.burst(top, 0xffd36e, 5, 3.2, { up: 0.8, life: 0.35, size: 0.11, gravity: 3 });
+    this.ui.spawnDamageText(top, String(Math.max(1, Math.round(amount))), crit ? 'crit' : dot ? 'dot' : source === 'bow' ? 'arrow' : 'normal');
+    if (dot) return;
+    this.combo++;
+    this.comboT = COMBO_WINDOW;
+    if (crit && this.frameHits <= 4) {
+      this.audio.crit();
+      this.effects.glint(point.x, point.y + 0.2, point.z, 0xffd36e, 2.4, 0.16);
     }
   }
 
@@ -491,16 +549,27 @@ export class Game {
       this.ui.announce('BOSS BESIEGT', 'Die Horde gerät ins Wanken');
       this.pickups.spawnXpBurst(e.pos, e.xpValue, 12);
       for (let i = 0; i < 4; i++) this.pickups.spawnOrb(e.pos, 'heal', 0.14);
-      this.hitStop(0.1);
+      this.hitStop(0.28);
+      this.timeCtl.slowMo(2.2, 0.18);
+      this.screenFlash(0xffc8a0, 0.5);
+      this.punch(-5);
       return;
     }
     this.pickups.spawnXpBurst(e.pos, e.xpValue, clamp(Math.round(e.xpValue / 6), 1, 6));
     const now = this.elapsed;
     if (now - this.lastDieSound > 0.045) {
       this.lastDieSound = now;
-      this.audio.enemyDie();
+      this.audio.enemyDie(e.type === 'brute');
     }
-    if (e.type === 'brute') this.shake(0.2);
+    if (e.type === 'brute') {
+      this.shake(0.4);
+      this.hitStop(0.12);
+    }
+    // letzter Gegner der Welle: kurzer Moment zum Genießen
+    if (this.state === 'playing' && this.waveState === 'fighting' && this.enemies.aliveCount === 0 && !this.player.dead) {
+      this.timeCtl.slowMo(1.1, 0.22);
+      this.punch(-3.5);
+    }
     // Gelegentlich Heilung fallen lassen
     const healChance = e.type === 'brute' ? 0.3 : e.type === 'shooter' ? 0.12 : 0.055;
     const lowHpBonus = this.player.hp / this.player.stats.maxHp < 0.35 ? 1.8 : 1;
@@ -509,17 +578,72 @@ export class Game {
     }
   }
 
-  onEnemyMelee(e: Enemy): void {
-    this.effects.slash(e.pos, e.group.rotation.y, e.cfg.attackRange + 0.5, e.cfg.color, 1, 0.22, 0.55, 0);
+  /** Gegner schlägt zu: sichtbarer Prankenhieb. */
+  onEnemyStrike(e: Enemy): void {
+    this.effects.slash(e.pos, e.group.rotation.y, e.cfg.attackRange + 0.5, e.cfg.color, 1, 0.24, 0.8, 0);
     this.audio.enemySwing();
   }
 
-  onPlayerHurt(dmg: number): void {
+  onPlayerHurt(dmg: number, attacker?: Enemy): void {
     this.audio.hurt();
     this.ui.flashHit();
-    this.postfx.pulseHurt(0.8);
+    this.postfx.pulseHurt(0.85);
     this.ui.spawnDamageText(new THREE.Vector3(this.player.pos.x, this.player.pos.y + 2.25, this.player.pos.z), `-${Math.max(1, Math.round(dmg))}`, 'player');
     this.shake(0.55);
+    this.hitStop(0.09);
+    let side = Math.random() < 0.5 ? -1 : 1;
+    if (attacker) {
+      const dx = this.player.pos.x - attacker.pos.x;
+      const dz = this.player.pos.z - attacker.pos.z;
+      const l = Math.hypot(dx, dz) || 1;
+      this.kick(dx / l, 0, dz / l, 3);
+      side = dx * Math.cos(this.cameraYaw) - dz * Math.sin(this.cameraYaw) > 0 ? -1 : 1;
+    }
+    this.camRig.rollKick(side * 0.35);
+    this.combo = 0;
+    this.ui.setCombo(0, 0);
+  }
+
+  /** Würde in diesem Moment gleich etwas den Spieler treffen? */
+  checkPerfectDodge(): boolean {
+    const p = this.player.pos;
+    for (const e of this.enemies.list) if (e.threatens(p.x, p.z)) return true;
+    return this.projectiles.threatens(this.player);
+  }
+
+  onPerfectDodge(): void {
+    this.timeCtl.slowMo(1.1, 0.28, 0.85);
+    this.audio.perfectDodge();
+    this.ui.banner('PERFEKT AUSGEWICHEN', 'Nächster Schlag ist kritisch');
+    this.player.grantRiposte();
+    const at = new THREE.Vector3(this.player.pos.x, this.player.pos.y + 1.1, this.player.pos.z);
+    this.effects.glint(at.x, at.y, at.z, 0x9fe8ff, 4.5, 0.3);
+    this.effects.ring(this.player.pos, 0xbff4ff, 0.5, 6, 0.55, 0.8, true);
+    this.effects.onShockwave?.(at, 0.55, 5);
+  }
+
+  // ------------------------------------------------------------ Wucht
+  shake(amount: number): void {
+    this.camRig.addTrauma(Math.min(1, amount * 0.85 + 0.08));
+  }
+
+  /** Kamerastoß in Weltrichtung. */
+  kick(dx: number, dy: number, dz: number, power: number): void {
+    this.camRig.kick(dx, dy, dz, power);
+  }
+
+  /** Kurzer Zoom-Stoß (Grad): negativ = heran. */
+  punch(deg: number): void {
+    this.camRig.punch(deg);
+    if (Math.abs(deg) >= 2) this.postfx.blur(Math.min(1, Math.abs(deg) / 5) * this.camRig.strength);
+  }
+
+  hitStop(sec: number): void {
+    this.timeCtl.hitStop(sec);
+  }
+
+  screenFlash(color: number, strength: number): void {
+    this.postfx.flash(color, strength);
   }
 
   healPlayer(amount: number): void {
@@ -539,14 +663,6 @@ export class Game {
     }
   }
 
-  shake(amount: number): void {
-    this.shakeAmt = Math.min(1.5, this.shakeAmt + amount * 0.6);
-  }
-
-  hitStop(sec: number): void {
-    this.hitStopT = Math.max(this.hitStopT, sec);
-  }
-
   // ------------------------------------------------------------- Kamera
   private updateCamera(dt: number, menu: boolean): void {
     if (menu) {
@@ -563,7 +679,8 @@ export class Game {
     const ab = this.aimBlend;
 
     this.camTarget.x = damp(this.camTarget.x, p.x, 16, dt);
-    this.camTarget.y = damp(this.camTarget.y, p.y + 1.55 + ab * 0.25, 10, dt);
+    // etwas über dem Kopf, damit Gegner vor dem Spieler sichtbar bleiben
+    this.camTarget.y = damp(this.camTarget.y, p.y + 2.05 - ab * 0.25, 10, dt);
     this.camTarget.z = damp(this.camTarget.z, p.z, 16, dt);
 
     // Blickrichtung aus Yaw/Pitch (Kamera schaut entlang lookDir)
@@ -600,19 +717,16 @@ export class Game {
     let camY = pivotY - O.y * dist;
     camY = Math.max(camY, this.world.heightAt(camX, camZ) + 0.45);
 
-    this.shakeAmt = damp(this.shakeAmt, 0, 8.5, dt);
-    const s = this.shakeAmt * 0.32;
-    const sx = (Math.random() - 0.5) * 2 * s;
-    const sy = (Math.random() - 0.5) * 2 * s;
-    const sz = (Math.random() - 0.5) * 2 * s;
+    this.camera.position.set(camX, camY, camZ);
+    this.camera.lookAt(camX + L.x * 10, camY + L.y * 10, camZ + L.z * 10);
+  }
 
-    this.camera.position.set(camX + sx, camY + sy, camZ + sz);
-    this.camera.lookAt(camX + L.x * 10 + sx * 0.5, camY + L.y * 10 + sy * 0.5, camZ + L.z * 10 + sz * 0.5);
-    const fov = THREE.MathUtils.lerp(62, 50, ab);
-    if (Math.abs(this.camera.fov - fov) > 0.01) {
-      this.camera.fov = fov;
-      this.camera.updateProjectionMatrix();
-    }
+  /** Wackeln, Stöße und FOV erst nach dem Zielen auf die Kamera legen. */
+  private applyCameraFx(dt: number): void {
+    this.camRig.update(dt);
+    // beim Rennen in den Gegner weitet sich das Bild leicht
+    const dashing = this.player.dashT > 0 ? 3 : 0;
+    this.camRig.apply(this.camera, THREE.MathUtils.lerp(62 + dashing, 50, this.aimBlend));
     this.camera.updateMatrixWorld();
   }
 
@@ -707,11 +821,9 @@ export class Game {
 
   private tick(dt: number): void {
     this.elapsed += dt;
-    let simDt = dt;
-    if (this.hitStopT > 0) {
-      this.hitStopT = Math.max(0, this.hitStopT - dt);
-      simDt = dt * 0.05;
-    }
+    this.frameHits = 0;
+    const running = this.state === 'playing' || this.state === 'dead';
+    const t = running ? this.timeCtl.step(dt) : { player: dt, world: dt, fx: dt };
 
     switch (this.state) {
       case 'menu': {
@@ -719,6 +831,7 @@ export class Game {
         this.updateCamera(dt, true);
         this.world.update(dt, this.player.pos, this.camera.position);
         this.effects.update(dt);
+        this.camera.updateMatrixWorld();
         break;
       }
       case 'playing': {
@@ -729,15 +842,22 @@ export class Game {
         if (this.input.wheel !== 0) this.cameraDist = clamp(this.cameraDist + this.input.wheel * 0.8, 4.5, 13);
         this.runTime += dt;
 
-        this.updateCamera(simDt, false);
+        this.updateCamera(dt, false);
         this.updateAimDir();
 
-        this.player.update(simDt, this.input, this);
-        this.enemies.update(simDt, this);
-        this.projectiles.update(simDt, this);
-        this.pickups.update(simDt, this);
-        this.effects.update(simDt);
-        this.updateWaves(dt);
+        this.player.update(t.player, this.input, this);
+        this.enemies.update(t.world, this, dt);
+        this.projectiles.update(t.world, this);
+        this.pickups.update(t.world, this);
+        this.effects.update(t.fx);
+        this.applyCameraFx(dt);
+        this.updateWaves(t.world);
+
+        if (this.comboT > 0) {
+          this.comboT -= t.world;
+          if (this.comboT <= 0) this.combo = 0;
+        }
+        this.ui.setCombo(this.combo, this.comboT / COMBO_WINDOW);
 
         // Tod durch Gegner?
         if (this.player.dead) {
@@ -746,7 +866,7 @@ export class Game {
         }
 
         this.updateHud();
-        this.world.update(simDt, this.player.pos, this.camera.position);
+        this.world.update(t.world, this.player.pos, this.camera.position);
         this.ui.updateDamage(dt, this.camera);
 
         if (this.player.pendingLevels > 0) {
@@ -761,17 +881,19 @@ export class Game {
       case 'paused': {
         // eingefroren – nur Kamera/Himmel aktuell halten
         this.updateCamera(0, false);
+        this.applyCameraFx(0);
         this.world.update(0, this.player.pos, this.camera.position);
         this.ui.updateDamage(0, this.camera);
         break;
       }
       case 'dead': {
         this.deadT += dt;
-        this.player.update(simDt, this.input, this);
-        this.enemies.update(simDt, this);
-        this.projectiles.update(simDt, this);
-        this.effects.update(simDt);
+        this.player.update(t.player, this.input, this);
+        this.enemies.update(t.world, this, dt);
+        this.projectiles.update(t.world, this);
+        this.effects.update(t.fx);
         this.updateCamera(dt, false);
+        this.applyCameraFx(dt);
         this.world.update(dt, this.player.pos, this.camera.position);
         this.ui.updateDamage(dt, this.camera);
         this.ui.setCharge('none', 0);
@@ -784,6 +906,6 @@ export class Game {
     }
 
     this.input.endFrame();
-    this.postfx.render(dt, this.aimBlend);
+    this.postfx.render(dt, this.aimBlend, this.timeCtl.slowAmount, this.state === 'dead' ? 0 : this.player.hp / this.player.stats.maxHp);
   }
 }

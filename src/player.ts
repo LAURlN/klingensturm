@@ -1453,7 +1453,7 @@ export class Player {
     if (hits > 0) {
       if (riposte) this.riposteT = 0;
       if (!opts.quiet) {
-        game.audio.swordHit(heavy, kind === 'magic' ? 'slash' : kind);
+        game.audio.swordHit(heavy, kind === 'magic' ? 'slash' : kind === 'stick' ? 'pierce' : kind);
         // Standbild je nach Wucht: ca. 3 (Dolche) bis 10 Frames (Finisher), mehr bei Krit und Kill
         const stop = heavy ? 0.15 : m.style === 'dual' ? 0.045 : m.style === 'smash' ? 0.12 : 0.075;
         game.hitStop(stop + (anyCrit ? 0.03 : 0) + (anyKill ? 0.018 : 0) + Math.min(0.025, hits * 0.004));
@@ -1595,6 +1595,7 @@ export class Player {
           dmg: dmgBase * (crit ? stats.critMult : 1),
           crit,
           pierce,
+          graze: full ? (r.chargedGraze ?? 0) : 0,
           knock: 5 * (full ? 1.5 : 1),
           color: def.color,
           charged: full,

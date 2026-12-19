@@ -80,6 +80,7 @@ const _v = new THREE.Vector3();
 const _c = new THREE.Vector3();
 const _s = new THREE.Vector3();
 const _q = new THREE.Quaternion();
+const _fwd = new THREE.Vector3(0, 0, 1);
 
 export class Enemy {
   readonly id = nextId++;
@@ -120,6 +121,7 @@ export class Enemy {
   private blob: THREE.Mesh;
   private mats: THREE.MeshStandardMaterial[] = [];
   private ownedMats: THREE.Material[] = [];
+  private stuck: THREE.Object3D[] = [];
   private time = Math.random() * 10;
 
   // Trefferreaktion
@@ -868,7 +870,7 @@ export class Enemy {
     const meshes: THREE.Mesh[] = [];
     this.parts.visual.traverse((o) => {
       const m = o as THREE.Mesh;
-      if (m.isMesh) meshes.push(m);
+      if (m.isMesh && !m.userData.stuck) meshes.push(m);
     });
     const cy = this.pos.y + this.height * 0.45;
     for (const src of meshes) {
@@ -912,6 +914,25 @@ export class Enemy {
         1.6,
       );
     }
+  }
+
+  /** Lässt ein Geschoss im Körper stecken (bewegt sich mit allen Reaktionen und der Leiche mit). */
+  stick(arrow: THREE.Object3D, point: THREE.Vector3, dir: THREE.Vector3): void {
+    const v = this.parts.visual;
+    v.updateWorldMatrix(true, false);
+    v.getWorldScale(_s);
+    // Spitze sitzt im Körper, die Befiederung ragt zum Schützen hin heraus
+    const across = Math.hypot(point.x - this.pos.x, point.z - this.pos.z);
+    const depth = Math.max(0, Math.sqrt(Math.max(0, (this.radius * 0.8) ** 2 - across ** 2)));
+    _c.copy(point).addScaledVector(dir, -depth - 0.28);
+    _c.y = clamp(_c.y, this.pos.y + this.height * 0.25, this.pos.y + this.height * 0.8);
+    arrow.position.copy(v.worldToLocal(_c));
+    v.getWorldQuaternion(_q).invert();
+    arrow.quaternion.setFromUnitVectors(_fwd, dir).premultiply(_q);
+    arrow.scale.setScalar(1 / Math.max(0.01, _s.x));
+    v.add(arrow);
+    this.stuck.push(arrow);
+    if (this.stuck.length > 4) v.remove(this.stuck.shift()!);
   }
 
   dispose(scene: THREE.Scene): void {

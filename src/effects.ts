@@ -16,7 +16,8 @@ export interface BurstOptions {
   drag?: number;
 }
 
-export type HitKind = 'slash' | 'blunt' | 'pierce' | 'magic';
+/** `stick` = Geschoss bleibt stecken (spritzt zum Schützen zurück), `pierce` = geht durch */
+export type HitKind = 'slash' | 'blunt' | 'pierce' | 'stick' | 'magic';
 
 interface BeamFx {
   mesh: THREE.Mesh;
@@ -362,6 +363,9 @@ export class Effects {
         this.add.emit({ x, y, z, vx: dx * 26, vz: dz * 26, drag: 18, life: 0.13, size: 0.24, color: i ? 0xffffff : color, boost: 3, type: PType.spark, stretch: 0.12 });
       }
       this.sparks(p, dx, 0.2, dz, color, Math.round((6 + 6 * power) * many), 11 + 5 * power, 0.3);
+    } else if (kind === 'stick') {
+      if (lead) this.add.emit({ x, y, z, life: 0.14, size: 0.3 * power, grow: 3.5, color: 0xffffff, boost: 1.3, alpha: 0.85, type: PType.ring });
+      this.sparks(p, -dx, 0.5, -dz, color, Math.round((5 + 5 * power) * many), 7 + 3 * power, 0.75);
     } else {
       if (lead) this.add.emit({ x, y, z, life: 0.18, size: 0.3, grow: 4, color, boost: 1.3, alpha: 0.85, type: PType.ring });
       this.sparks(p, dx * 0.5, 0.5, dz * 0.5, color, Math.round((7 + 6 * power) * many), 8 + 3 * power, 0.9);

@@ -15,6 +15,8 @@ export interface ShotOpts {
   dmg: number;
   crit: boolean;
   pierce: number;
+  /** Zusätzliche Durchschläge, aber nur in einen Gegner direkt dahinter */
+  graze?: number;
   knock: number;
   color: number;
   charged: boolean;
@@ -54,7 +56,11 @@ interface Shot {
   radius: number;
   fxT: number;
   hit: Set<number>;
+  graze: number;
 }
+
+/** So weit hinter dem ersten Gegner (plus Körperradius) reicht ein Durchschuss */
+const GRAZE_REACH = 1.9;
 
 interface EnemyShot {
   active: boolean;
@@ -114,6 +120,7 @@ export class ProjectileManager {
   private tmpDir = new THREE.Vector3();
   private tmpPoint = new THREE.Vector3();
   private tmpV = new THREE.Vector3();
+  private stuckTpl = new Map<ProjKind, THREE.Group>();
 
   constructor(
     private scene: THREE.Scene,
@@ -259,6 +266,7 @@ export class ProjectileManager {
         radius: 0.3,
         fxT: 0,
         hit: new Set<number>(),
+        graze: 0,
       };
       this.shots.push(s);
     }
@@ -284,6 +292,7 @@ export class ProjectileManager {
     s.radius = HIT_RADIUS[o.kind] * (o.charged && o.kind !== 'lance' ? 1.25 : 1);
     s.fxT = 0;
     s.hit.clear();
+    s.graze = o.graze ?? 0;
     const gm = s.glow.material as THREE.SpriteMaterial;
     gm.color.setHex(o.color);
     const big = o.kind === 'fireball' || o.kind === 'firewave' ? 2.4 : o.kind === 'lance' || o.kind === 'javelin' ? 1.6 : 0.9;
@@ -295,6 +304,18 @@ export class ProjectileManager {
     s.group.position.copy(o.origin);
     this.tmpDir.copy(o.dir).normalize();
     s.group.quaternion.setFromUnitVectors(Z_AXIS, this.tmpDir);
+  }
+
+  /** Steht in Flugrichtung direkt hinter `first` noch jemand? */
+  private enemyBehind(game: Game, first: Enemy, nx: number, nz: number, skip: Set<number>): boolean {
+    for (const o of game.enemies.list) {
+      if (o.dead || o === first || skip.has(o.id)) continue;
+      const dx = o.pos.x - first.pos.x;
+      const dz = o.pos.z - first.pos.z;
+      const ahead = dx * nx + dz * nz;
+      if (ahead > 0 && ahead <= GRAZE_REACH + o.radius && Math.abs(dx * nz - dz * nx) <= o.radius + 0.3) return true;
+    }
+    return false;
   }
 
   /** Flächenschaden (Explosionen, Bodenwellen). */
@@ -488,8 +509,15 @@ export class ProjectileManager {
         this.tmpPoint.lerpVectors(s.prev, s.pos, best.t);
         const big = s.charged || s.kind === 'javelin' || s.kind === 'lance' || s.kind === 'axe';
         const magic = s.kind === 'fireball' || s.kind === 'skull' || s.kind === 'crystal' || s.kind === 'shard' || s.kind === 'firewave';
+        // Pfeile und Bolzen, die hier enden, bleiben sichtbar stecken – sonst wirkt es, als flögen sie durch
+        const behind = s.graze > 0 && s.pierce <= 0 && this.enemyBehind(game, e, nx, nz, s.hit);
+        const stops = (s.kind === 'arrow' || s.kind === 'bolt') && s.pierce <= 0 && !behind && s.bounce <= 0 && !s.returns;
+        if (stops) {
+          this.tmpDir.copy(s.vel).normalize();
+          e.stick(this.buildStuck(s.kind), this.tmpPoint, this.tmpDir);
+        }
         game.damageEnemy(e, s.dmg, s.crit, nx, nz, s.knock * (big ? 1.4 : 1), 'bow', {
-          kind: magic ? 'magic' : s.kind === 'axe' || s.kind === 'chakram' ? 'slash' : 'pierce',
+          kind: magic ? 'magic' : s.kind === 'axe' || s.kind === 'chakram' ? 'slash' : stops ? 'stick' : 'pierce',
           color: s.color,
           power: big ? 1.3 : s.kind === 'crystal' ? 0.55 : 0.85,
           heavy: s.charged,
@@ -525,6 +553,12 @@ export class ProjectileManager {
           s.pierce--;
           continue;
         }
+        if (behind) {
+          // noch kurz weiterfliegen, gerade weit genug für den Gegner dahinter
+          s.graze--;
+          s.life = Math.min(s.life, (GRAZE_REACH + 1.5) / Math.max(1, s.speed));
+          continue;
+        }
         if (s.returns) {
           s.returning = true;
           s.life = 3;
@@ -548,6 +582,25 @@ export class ProjectileManager {
 
       this.emitTrail(dt, game, s);
     }
+  }
+
+  /** Steckender Pfeil: Schaft, Federn – geteilte Geometrie für alle. */
+  private buildStuck(kind: ProjKind): THREE.Object3D {
+    let tpl = this.stuckTpl.get(kind);
+    if (!tpl) {
+      tpl = new THREE.Group();
+      const v = this.buildVisual(kind);
+      // Schaft, Spitze und Federn – ohne Leuchtsprite
+      for (const part of [...v.spinner.children]) {
+        const m = part as THREE.Mesh;
+        m.castShadow = false;
+        m.userData.shared = true;
+        m.userData.stuck = true;
+        tpl.add(m);
+      }
+      this.stuckTpl.set(kind, tpl);
+    }
+    return tpl.clone();
   }
 
   /** Leuchtschweif: lückenlos entlang der zurückgelegten Strecke. */

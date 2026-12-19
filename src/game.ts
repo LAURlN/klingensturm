@@ -547,7 +547,8 @@ export class Game {
       if (this.frameHits <= 6) {
         const lead = this.frameHits === 1;
         this.effects.impact(point, dirX, dirZ, color, lead ? power : power * 0.85, kind, opts.swipe ?? 1, lead);
-        this.effects.ichor(point, dirX, dirZ, e.cfg.ichor, crit || opts.heavy ? 9 : 5);
+        const spray = kind === 'stick' ? -0.6 : 1;
+        this.effects.ichor(point, dirX * spray, dirZ * spray, e.cfg.ichor, crit || opts.heavy ? 9 : 5);
       } else if (this.frameHits <= 18) {
         this.effects.sparks(point, dirX, 0.4, dirZ, color, 4, 9, 0.5);
       }

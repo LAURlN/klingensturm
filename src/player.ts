@@ -10,7 +10,6 @@ import {
   cyl,
   ell,
   folds,
-  inside,
   Kit,
   lathe,
   limb,
@@ -29,6 +28,9 @@ import { STARTER_WEAPONS, weaponById, type HeavyKind, type MeleeStyle, type Proj
 
 /** Zweihändig geführte Waffen (linke Hand greift mit). */
 const TWO_HANDED = new Set(['hammer', 'scythe', 'spear']);
+
+/** Anteil der vollen Spannung, den ein aufgeladener Fernkampfschuss mindestens braucht. */
+export const MIN_RANGED_CHARGE = 0.5;
 
 interface Pose {
   ax: number;
@@ -237,13 +239,17 @@ export class Player {
   // ---- Fernkampf
   bowDrawing = false;
   bowCharge = 0;
-  /** Mindestabstand zwischen zwei Schuessen, damit Klick-Spam sich nicht lohnt */
-  private rangedCdT = 0;
   private autoT = 0;
   private throwT = -1;
   private kick = 0;
   /** Vertikaler Zielwinkel (rad), für die Bogen-Pose */
   private aimPitch = 0;
+
+  /** Erst ab der Mindestladung löst Loslassen einen Schuss aus (Dauerfeuer ist immer bereit). */
+  get rangedReady(): boolean {
+    if (!this.bowDrawing) return false;
+    return this.rangedDef.ranged!.charge <= 0 || this.bowCharge >= MIN_RANGED_CHARGE;
+  }
 
   // Effekte
   private walkPhase = 0;
@@ -298,42 +304,56 @@ export class Player {
     this.group.add(g);
 
     const PI = Math.PI;
-    const steel: Surf = { c: 0xa6b0b8, r: 0.28, m: 0.9, v: 0.08 };
-    const steelD: Surf = { c: 0x46525c, r: 0.35, m: 0.85 };
-    const enamel: Surf = { c: 0x2a5a5a, r: 0.35, m: 0.5 };
-    const gold: Surf = { c: 0xc9a24a, r: 0.28, m: 0.9, v: 0.05 };
-    const tunic: Surf = { c: 0x284a50, r: 0.85, v: 0.15 };
-    const leather: Surf = { c: 0x6a4428, r: 0.6, v: 0.18 };
-    const leatherD: Surf = { c: 0x3a2618, r: 0.7 };
-    const pants: Surf = { c: 0x2c2a30, r: 0.9 };
+    const steel: Surf = { c: 0x8f9da8, r: 0.25, m: 0.92, v: 0.05 };
+    const steelD: Surf = { c: 0x3a4550, r: 0.34, m: 0.86, v: 0.06 };
+    const polish: Surf = { c: 0xc6d1da, r: 0.17, m: 0.95, v: 0.04 };
+    const mail: Surf = { c: 0x464d56, r: 0.6, m: 0.55, v: 0.14 };
+    const gold: Surf = { c: 0xc59a3e, r: 0.25, m: 0.92, v: 0.04 };
+    const tunic: Surf = { c: 0x1a3c50, r: 0.86, v: 0.12 };
+    const leather: Surf = { c: 0x5c3b23, r: 0.65, v: 0.15 };
+    const leatherD: Surf = { c: 0x32231a, r: 0.72 };
     const crimson: Surf = { c: 0x8a1f30, r: 0.85, v: 0.15 };
     const crimsonD: Surf = { c: 0x501422, r: 0.9 };
-    const skin: Surf = { c: 0xc99a76, r: 0.55, v: 0.05 };
-    const eye: Surf = { c: 0x9ffbea, r: 0.3, e: 0.7, v: 0 };
+    const enamel: Surf = { c: 0x4fd8c8, r: 0.3, m: 0.4, e: 0.75, v: 0 };
+    const voidS: Surf = { c: 0x0b1016, r: 0.45, m: 0.25, v: 0 };
+    const eye: Surf = { c: 0x9ffbea, r: 0.25, e: 1.35, v: 0 };
 
     this.bodyMat = makeCharMaterial(0x8fd8ff, 0.55, THREE.FrontSide, 0.55);
     const R = new Rig(this.bodyMat, true);
 
-    // ---- Rumpf, Gürtel, Waffenrock
+    // ---- Schlanke Rüstung: Waffenrock, Küras, Hüftgürtel, Wappenrock
+    const skirt = folds(
+      lathe([[0, 0.63], [0.247, 0.63], [0.236, 0.71], [0.204, 0.82], [0.181, 0.92], [0.17, 0.99], [0, 0.995]], 26),
+      9,
+      0.045,
+      0.63,
+      0.95,
+    );
+    const gambeson = lathe([[0, 0.97], [0.176, 0.97], [0.188, 1.05], [0.2, 1.12], [0.207, 1.17], [0, 1.18]], 24);
+    const cuirass = lathe(
+      [[0, 1.15], [0.202, 1.15], [0.225, 1.19], [0.25, 1.26], [0.266, 1.35], [0.262, 1.42], [0.226, 1.485], [0.152, 1.535], [0.11, 1.56], [0, 1.565]],
+      26,
+    );
     const body = new Kit()
-      .add(folds(lathe([[0, 0.55], [0.33, 0.55], [0.3, 0.7], [0.27, 0.85], [0.26, 0.95], [0, 0.97]], 22), 8, 0.07, 0.55, 0.9), tunic)
-      .addMirrored(() => box(0.16, 0.26, 0.03, 0.01), steel, { p: [0.15, 0.76, 0.21], r: [-0.22, 0.35, 0] })
-      .add(box(0.2, 0.24, 0.03, 0.01), steelD, { p: [0, 0.76, -0.24], r: [0.2, 0, 0] })
-      .add(torus(0.285, 0.045, 6, 24), leather, { p: [0, 0.93, 0], r: [PI / 2, 0, 0], s: [1, 0.82, 1] })
-      .add(box(0.09, 0.08, 0.03, 0.01), gold, { p: [0, 0.93, 0.245] })
-      .add(box(0.1, 0.12, 0.07, 0.02), leatherD, { p: [-0.24, 0.86, 0.1], r: [0, -0.7, 0] })
-      .add(lathe([[0, 0.9], [0.27, 0.92], [0.29, 1.05], [0.33, 1.25], [0.35, 1.38], [0.3, 1.5], [0.17, 1.58], [0, 1.6]], 22), tunic, { s: [1, 1, 0.75] })
-      .add(ell(0.32, 0.28, 0.24), steel, { p: [0, 1.3, 0.06] })
-      .add(ell(0.3, 0.26, 0.17), steelD, { p: [0, 1.3, -0.07] })
-      .add(box(0.03, 0.34, 0.03, 0.01), gold, { p: [0, 1.28, 0.305] })
-      .add(new THREE.OctahedronGeometry(0.05), { ...enamel, e: 0.8, c: 0x4fd8c8 }, { p: [0, 1.38, 0.31], s: [1, 1.3, 0.5] })
-      .addMirrored(() => torus(0.1, 0.012, 5, 14, Math.PI), gold, { p: [0.13, 1.17, 0.24], r: [0, 0.5, PI] })
-      .add(torus(0.16, 0.07, 8, 20), crimson, { p: [0, 1.58, 0.01], r: [PI / 2, 0, 0] })
-      .add(box(0.12, 0.34, 0.025, 0.01), crimsonD, { p: [-0.1, 1.42, -0.23], r: [0.15, 0, -0.1] });
+      .add(skirt, tunic, { s: [1, 1, 0.82] })
+      .add(gambeson, tunic, { s: [1, 1, 0.68] })
+      .add(cuirass, steel, { s: [1, 1, 0.68] })
+      .add(torus(0.207, 0.011, 6, 24), gold, { p: [0, 1.168, 0], r: [PI / 2, 0, 0], s: [1, 0.68, 1] })
+      .add(box(0.145, 0.31, 0.028, 0.012), crimson, { p: [0, 0.782, 0.176], r: [-0.16, 0, 0] })
+      .add(box(0.15, 0.026, 0.03, 0.012), gold, { p: [0, 0.642, 0.199], r: [-0.16, 0, 0] })
+      .add(box(0.02, 0.24, 0.018, 0.008), gold, { p: [0, 0.79, 0.194], r: [-0.16, 0, 0] })
+      .add(torus(0.182, 0.033, 7, 24), leather, { p: [0, 0.995, 0], r: [PI / 2, 0, 0], s: [1, 0.79, 1] })
+      .add(box(0.078, 0.068, 0.032, 0.014), gold, { p: [0, 0.995, 0.165] })
+      .add(new THREE.OctahedronGeometry(0.024), enamel, { p: [0, 0.995, 0.185], s: [1, 1.2, 0.4] })
+      .add(box(0.028, 0.2, 0.032, 0.012), polish, { p: [0, 1.275, 0.169], r: [0.154, 0, 0] })
+      .add(torus(0.044, 0.011, 6, 20), gold, { p: [0, 1.435, 0.181] })
+      .add(new THREE.OctahedronGeometry(0.03), enamel, { p: [0, 1.435, 0.193], s: [1, 1.15, 0.5] })
+      .add(torus(0.125, 0.032, 7, 24), steelD, { p: [0, 1.532, 0], r: [PI / 2, 0, 0], s: [1, 0.84, 1] })
+      .add(torus(0.132, 0.009, 5, 24), gold, { p: [0, 1.512, 0], r: [PI / 2, 0, 0], s: [1, 0.84, 1] });
     R.mesh(g, body);
 
     // ---- Köcher an der Hüfte
-    const quiver = R.joint(g, 'quiver', [0.27, 0.98, -0.14], [0.35, 0, -0.25]);
+    const quiver = R.joint(g, 'quiver', [0.225, 0.95, -0.12], [0.35, 0, -0.25]);
     const qk = new Kit()
       .add(cyl(0.065, 0.055, 0.48, 12), leather)
       .add(torus(0.066, 0.012, 5, 14), gold, { p: [0, 0.22, 0], r: [PI / 2, 0, 0] })
@@ -347,39 +367,61 @@ export class Player {
     }
     R.mesh(quiver, qk);
 
-    // ---- Kopf mit Kapuze und Halstuch
+    // ---- Kopf mit Ritterhelm, Visier und Federbusch
     const head = R.joint(g, 'head', [0, 1.73, 0.01]);
     this.head = head;
-    const hoodGeo = () => new THREE.SphereGeometry(0.215, 22, 14, PI / 2 + 0.85, Math.PI * 2 - 1.7);
+    const plume = (x: number, drop: number) =>
+      tube(
+        [
+          [x * 0.55, 0.218 - drop, 0.035],
+          [x, 0.28 - drop, -0.03],
+          [x, 0.29 - drop, -0.125],
+          [x * 0.7, 0.238 - drop, -0.22],
+          [x * 0.4, 0.13 - drop, -0.295],
+        ],
+        0.05 - drop * 0.6,
+        0.012,
+        8,
+        14,
+      );
     R.mesh(
       head,
       new Kit()
-        .add(ell(0.15, 0.17, 0.155), skin, { p: [0, 0, 0.03] })
-        .add(hoodGeo(), crimson, { p: [0, 0.05, -0.02], s: [1, 1.15, 1.05] })
-        .add(inside(hoodGeo()), crimsonD, { p: [0, 0.05, -0.02], s: [0.97, 1.12, 1.02] })
-        .add(tube([[0, 0.12, -0.15], [0, 0.08, -0.3], [0, -0.06, -0.38]], 0.09, 0.01, 8, 10), crimson)
-        .add(ell(0.158, 0.085, 0.12), crimsonD, { p: [0, -0.09, 0.075] })
-        .add(torus(0.165, 0.03, 6, 22, Math.PI * 1.25), crimsonD, { p: [0, 0.03, 0.12], r: [0, 0, -PI * 0.125], s: [1, 1.25, 1] })
-        .add(ell(0.13, 0.05, 0.1), { c: 0x3a2a20, r: 0.8 }, { p: [0, 0.1, 0.1] })
-        .addMirrored(() => sphere(0.022, 8, 6), eye, { p: [0.055, 0.02, 0.168] }),
+        .add(cyl(0.082, 0.098, 0.14, 14), mail, { p: [0, -0.12, -0.01] })
+        .add(ell(0.158, 0.166, 0.178, 22, 16), steel, { p: [0, 0.058, -0.018] })
+        .add(ell(0.138, 0.105, 0.152, 20, 12), steelD, { p: [0, -0.022, 0.028] })
+        .add(ell(0.112, 0.023, 0.034), voidS, { p: [0, 0.046, 0.14] })
+        .add(box(0.032, 0.009, 0.012, 0.004), eye, { p: [0.048, 0.046, 0.171], r: [0, 0, 0.28] })
+        .add(box(0.032, 0.009, 0.012, 0.004), eye, { p: [-0.048, 0.046, 0.171], r: [0, 0, -0.28] })
+        .add(box(0.024, 0.145, 0.034, 0.01), polish, { p: [0, 0.015, 0.163], r: [0.05, 0, 0] })
+        .add(box(0.244, 0.04, 0.064, 0.018), steel, { p: [0, 0.088, 0.126], r: [0.26, 0, 0] })
+        .add(torus(0.162, 0.0115, 6, 26), gold, { p: [0, 0.078, -0.016], r: [PI / 2, 0, 0], s: [1, 1.07, 1] })
+        .addMirrored(() => sphere(0.018, 8, 6), gold, { p: [0.142, 0.022, 0.045] })
+        .addMirrored(() => ell(0.011, 0.011, 0.008, 8, 6), voidS, { p: [0.028, -0.058, 0.164] })
+        .addMirrored(() => ell(0.011, 0.011, 0.008, 8, 6), voidS, { p: [0.047, -0.04, 0.164] })
+        .add(plume(0, 0), crimson, { s: [0.8, 1, 1] })
+        .add(plume(0.036, 0.01), crimsonD)
+        .add(plume(-0.036, 0.01), crimson)
+        .add(torus(0.044, 0.011, 6, 16), gold, { p: [0, 0.216, 0.012], r: [PI / 2, 0, 0], s: [1, 1.25, 1] }),
     );
 
-    // ---- Arme
+    // ---- Arme: schlanke Ärmel, geteilte Schulterplatten, Vambraces
     const upper = new Kit()
-      .add(ell(0.17, 0.13, 0.17), steel, { p: [0, 0.05, 0] })
-      .add(ell(0.155, 0.075, 0.16), enamel, { p: [0, -0.05, 0] })
-      .add(torus(0.15, 0.015, 5, 20), gold, { p: [0, -0.07, 0], r: [PI / 2, 0, 0] })
-      .add(limb(0.07, 0.06, 0.3), tunic)
+      .add(ell(0.118, 0.096, 0.125, 18, 12), steel, { p: [0, 0.035, 0] })
+      .add(ell(0.1, 0.066, 0.108, 16, 10), steelD, { p: [0, -0.05, 0] })
+      .add(torus(0.106, 0.01, 5, 20), gold, { p: [0, -0.018, 0], r: [PI / 2, 0, 0], s: [1, 1.07, 1] })
+      .add(limb(0.058, 0.05, 0.29), tunic)
       .build();
     const fore = new Kit()
-      .add(limb(0.065, 0.055, 0.27), leather)
-      .add(cyl(0.08, 0.07, 0.17, 12), steel, { p: [0, -0.13, 0] })
-      .add(torus(0.075, 0.01, 5, 14), gold, { p: [0, -0.215, 0], r: [PI / 2, 0, 0] })
-      .add(ell(0.06, 0.075, 0.065), leatherD, { p: [0, -0.31, 0.01] })
-      .add(ell(0.025, 0.04, 0.025), leatherD, { p: [0, -0.29, 0.06], r: [0.6, 0, 0] })
+      .add(limb(0.05, 0.042, 0.27), leatherD)
+      .add(ell(0.058, 0.055, 0.058), steelD, { p: [0, -0.012, 0] })
+      .add(cyl(0.06, 0.048, 0.19, 14), steel, { p: [0, -0.11, 0] })
+      .add(torus(0.051, 0.009, 5, 16), gold, { p: [0, -0.205, 0], r: [PI / 2, 0, 0] })
+      .add(ell(0.052, 0.064, 0.056), leatherD, { p: [0, -0.292, 0.005] })
+      .add(ell(0.022, 0.036, 0.024), leatherD, { p: [0, -0.278, 0.055], r: [0.6, 0, 0] })
       .build();
-    this.armR.position.set(0.41, 1.45, 0);
-    this.armL.position.set(-0.41, 1.45, 0);
+    this.armR.position.set(0.38, 1.45, 0);
+    this.armL.position.set(-0.38, 1.45, 0);
     g.add(this.armR, this.armL);
     for (const [arm, foreJ] of [
       [this.armR, this.foreR],
@@ -395,18 +437,27 @@ export class Player {
       foreJ.add(f);
     }
 
-    // ---- Beine
-    const thigh = new Kit().add(limb(0.1, 0.085, 0.42), pants).add(cyl(0.105, 0.1, 0.1, 12), leather, { p: [0, -0.02, 0] }).build();
-    const shin = new Kit()
-      .add(limb(0.085, 0.075, 0.38), leather)
-      .add(cyl(0.1, 0.092, 0.08, 12), leatherD, { p: [0, -0.1, 0] })
-      .add(ell(0.08, 0.07, 0.06), steel, { p: [0, 0.0, 0.07] })
-      .add(box(0.1, 0.2, 0.04, 0.015), steel, { p: [0, -0.22, 0.075] })
-      .add(box(0.12, 0.09, 0.27, 0.04), leather, { p: [0, -0.4, 0.055] })
-      .add(box(0.125, 0.03, 0.28, 0.012), leatherD, { p: [0, -0.44, 0.055] })
+    // ---- Beine: Beinplatten, spitze Knie, schlanke Schienen, Sabatons
+    const thigh = new Kit()
+      .add(limb(0.08, 0.068, 0.41), mail)
+      .add(
+        lathe([[0.069, -0.39], [0.072, -0.35], [0.075, -0.28], [0.08, -0.17], [0.086, -0.09], [0.083, -0.05]], 10, -1.75, 3.5),
+        steel,
+      )
+      .add(torus(0.086, 0.012, 5, 18), leather, { p: [0, -0.075, 0], r: [PI / 2, 0, 0] })
+      .add(box(0.02, 0.25, 0.026, 0.01), polish, { p: [0, -0.2, 0.068], r: [-0.02, 0, 0] })
       .build();
-    this.legL.position.set(-0.14, 0.86, 0);
-    this.legR.position.set(0.14, 0.86, 0);
+    const shin = new Kit()
+      .add(limb(0.064, 0.054, 0.36), mail)
+      .add(lathe([[0, -0.35], [0.058, -0.335], [0.07, -0.26], [0.064, -0.18], [0.07, -0.09], [0.073, -0.025], [0, 0.005]], 16), steel)
+      .add(ell(0.068, 0.08, 0.072, 14, 10), steel, { p: [0, 0, 0.048] })
+      .add(sphere(0.018, 8, 6), gold, { p: [0, 0, 0.114] })
+      .add(box(0.096, 0.08, 0.19, 0.03), steel, { p: [0, -0.39, 0.055] })
+      .add(ell(0.054, 0.05, 0.08), steel, { p: [0, -0.39, 0.145] })
+      .add(box(0.104, 0.03, 0.28, 0.012), leatherD, { p: [0, -0.43, 0.07] })
+      .build();
+    this.legL.position.set(-0.135, 0.86, 0);
+    this.legR.position.set(0.135, 0.86, 0);
     g.add(this.legL, this.legR);
     for (const [leg, shinJ] of [
       [this.legL, this.shinL],
@@ -425,7 +476,10 @@ export class Player {
     // ---- Spangen, an denen der Umhang hängt (der Stoff selbst: cape.ts)
     R.mesh(
       g,
-      new Kit().add(box(0.46, 0.06, 0.05, 0.02), crimsonD, { p: [0, 1.55, -0.19] }).addMirrored(() => sphere(0.035, 10, 8), gold, { p: [0.22, 1.545, -0.2] }),
+      new Kit()
+        .add(box(0.36, 0.055, 0.045, 0.02), steelD, { p: [0, 1.535, -0.175] })
+        .add(box(0.11, 0.04, 0.035, 0.015), crimson, { p: [0, 1.535, -0.2] })
+        .addMirrored(() => sphere(0.032, 10, 8), gold, { p: [0.175, 1.535, -0.19] }),
     );
 
     // ---- Waffenhalter (Arme drehen in der Reihenfolge Gieren → Heben → Abspreizen)
@@ -480,7 +534,7 @@ export class Player {
     this.updateBowString(-0.21);
 
     // Halter auf dem Rücken
-    this.bowBack.position.set(0.04, 1.24, -0.26);
+    this.bowBack.position.set(0.03, 1.21, -0.205);
     this.bowBack.rotation.set(0.12, 0, 0.55);
     g.add(this.bowBack);
 
@@ -503,6 +557,51 @@ export class Player {
       m.scale.set(1, len, 1);
       m.rotation.set(Math.atan2(dz, dy), 0, 0);
     }
+  }
+
+  /** Richtet die Pfeilachse vom Bogen aus auf den Zielpunkt unter dem Fadenkreuz. */
+  private aimBowAt(game: Game): void {
+    const pivot = this.bowPivot.position;
+    const gy = this.bowGroup.position.y;
+    const cy = Math.cos(this.yaw);
+    const sy = Math.sin(this.yaw);
+    const wx = game.aimPoint.x - this.pos.x;
+    const wy = game.aimPoint.y - this.pos.y - pivot.y;
+    const wz = game.aimPoint.z - this.pos.z;
+    const tx = cy * wx - sy * wz - pivot.x;
+    const ty = wy;
+    const tz = sy * wx + cy * wz - pivot.z;
+    let pitch = -this.aimPitch;
+    let yaw = 0;
+    for (let i = 0; i < 3; i++) {
+      const cp = Math.cos(pitch);
+      const sp = Math.sin(pitch);
+      const vx = tx;
+      const vy = ty - gy * cp;
+      const vz = tz - gy * sp;
+      const inv = 1 / (Math.hypot(vx, vy, vz) || 1);
+      yaw = Math.asin(clamp(vx * inv, -1, 1));
+      pitch = Math.atan2(-vy, vz);
+    }
+    this.bowPivot.rotation.set(pitch, yaw, 0);
+  }
+
+  /** Weltposition des gezeichneten Pfeils; der Schuss startet dort, wo der Pfeil sichtbar liegt. */
+  private bowArrowOrigin(out: THREE.Vector3): THREE.Vector3 {
+    const g = this.bowGroup;
+    out.set(0, g.position.y, g.position.z + g.scale.z * this.bowArrow.position.z);
+    out.applyEuler(this.bowPivot.rotation);
+    out.x += this.bowPivot.position.x;
+    out.y += this.bowPivot.position.y;
+    out.z += this.bowPivot.position.z;
+    const cy = Math.cos(this.yaw);
+    const sy = Math.sin(this.yaw);
+    const lx = out.x;
+    const lz = out.z;
+    out.x = this.pos.x + cy * lx + sy * lz;
+    out.y += this.pos.y;
+    out.z = this.pos.z - sy * lx + cy * lz;
+    return out;
   }
 
   // -------------------------------------------------------------- Logik
@@ -616,7 +715,7 @@ export class Player {
     this.slopeZ = (w.heightAt(this.pos.x, this.pos.z + 0.6) - this.groundY) / 0.6;
 
     this.group.position.copy(this.pos);
-    this.animate(dt);
+    this.animate(dt, game);
   }
 
   // ================================================================ Waffen
@@ -768,7 +867,6 @@ export class Player {
       this.rangedIdx = i;
       this.bowDrawing = false;
       this.bowCharge = 0;
-      this.rangedCdT = 0;
       this.equipRangedModel();
     }
     this.equipPop = 1;
@@ -1513,9 +1611,8 @@ export class Player {
       if (this.throwT > 0.32) this.throwT = -1;
     }
     this.kick = Math.max(0, this.kick - dt * 6);
-    this.rangedCdT = Math.max(0, this.rangedCdT - dt);
 
-    if (input.rightPressed && !this.dead && !(this.atk && this.atk.heavy) && this.rangedCdT <= 0) {
+    if (input.rightPressed && !this.dead && !(this.atk && this.atk.heavy)) {
       this.cancelMelee();
       this.bowDrawing = true;
       this.bowCharge = 0;
@@ -1526,12 +1623,14 @@ export class Player {
     if (!this.bowDrawing) return;
 
     if (r.charge > 0) {
-      this.bowCharge = Math.min(1, this.bowCharge + (dt * this.stats.bowChargeSpeed) / r.charge);
-      if (!input.right) {
-        this.fireRanged(game, this.bowCharge);
+      if (input.right) {
+        this.bowCharge = Math.min(1, this.bowCharge + (dt * this.stats.bowChargeSpeed) / r.charge);
+      } else {
+        const canShoot = this.bowCharge >= MIN_RANGED_CHARGE;
+        if (canShoot) this.fireRanged(game, this.bowCharge);
         this.bowDrawing = false;
         this.bowCharge = 0;
-        if (r.pose !== 'throw') this.placeRanged(false);
+        if (r.pose !== 'throw' || !canShoot) this.placeRanged(false);
       }
     } else {
       // Dauerfeuer
@@ -1553,7 +1652,10 @@ export class Player {
     const r = def.ranged!;
     const stats = this.stats;
     const full = r.charge > 0 && c >= 0.98;
-    const k = r.charge > 0 ? 0.45 + (r.chargedMult - 0.45) * c : 1;
+    const k =
+      r.charge > 0
+        ? 0.45 + (r.chargedMult - 0.45) * clamp((c - MIN_RANGED_CHARGE) / (1 - MIN_RANGED_CHARGE), 0, 1)
+        : 1;
     const dmgBase = r.dmg * this.rangedMult * k;
     const kind: ProjKind = full && r.chargedProj ? r.chargedProj : r.proj;
     const count = (full && r.chargedCount ? r.chargedCount : r.count) + (kind === 'lightning' ? 0 : stats.multishot);
@@ -1564,7 +1666,7 @@ export class Player {
 
     // Abschusspunkt
     const origin = new THREE.Vector3();
-    if (r.pose === 'bow') origin.set(this.pos.x, this.pos.y + 1.4, this.pos.z).addScaledVector(this.facing, 0.7);
+    if (r.pose === 'bow') this.bowArrowOrigin(origin);
     else if (r.pose === 'throw') this.throwHolder.getWorldPosition(origin);
     else this.rangedMuzzle.getWorldPosition(origin);
 
@@ -1613,9 +1715,6 @@ export class Player {
       }
     }
 
-    if (r.charge > 0) {
-      this.rangedCdT = 0.3 + (r.charge * 0.4) / Math.sqrt(this.stats.bowChargeSpeed);
-    }
     game.audio.bowShoot(full);
     game.shake(r.charge > 0 ? 0.1 + c * 0.24 : 0.04);
     game.kick(-game.aimDir.x, 0, -game.aimDir.z, r.charge > 0 ? 0.6 + c * 2 : 0.35);
@@ -1698,7 +1797,7 @@ export class Player {
   }
 
   // ---- Animation
-  private animate(dt: number): void {
+  private animate(dt: number, game: Game): void {
     const speed = Math.hypot(this.vel.x, this.vel.z);
     const speedFactor = clamp(speed / Math.max(1, this.stats.moveSpeed), 0, 1.35);
     const dashing = this.dashT > 0;
@@ -1803,13 +1902,14 @@ export class Player {
     this.bowBack.visible = !this.bowDrawing || r.pose === 'throw';
     if (this.bowDrawing) {
       const c = this.bowCharge;
-      this.bowPivot.rotation.x = -this.aimPitch;
+      this.bowPivot.rotation.set(-this.aimPitch, 0, 0);
       if (r.pose === 'bow') {
         this.bowGroup.scale.setScalar(1 + c * 0.05);
         this.bowArrow.position.z = 0.24 - c * 0.18;
-        this.bowArrow.visible = c > 0.05;
+        this.bowArrow.visible = c >= MIN_RANGED_CHARGE;
         this.updateBowString(this.bowArrow.position.z - 0.45);
         this.bowGroup.position.set(0, -0.12 + Math.sin(t * 3) * 0.01, 0.44 - c * 0.08);
+        this.aimBowAt(game);
       } else {
         this.bowGroup.scale.setScalar(1);
         this.bowGroup.position.set(0, -0.12 - this.kick * 0.04, 0.44 - this.kick * 0.08);

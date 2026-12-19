@@ -715,10 +715,11 @@ export class UI {
     this.dashKey.classList.toggle('ready', ready);
   }
 
-  setCharge(kind: 'none' | 'sword' | 'bow', ratio: number): void {
+  setCharge(kind: 'none' | 'sword' | 'bow', ratio: number, ready = true): void {
     const p = Math.max(0, Math.min(1, ratio));
     this.crosshair.classList.toggle('charging', kind !== 'none' && p > 0.01);
     this.crosshair.classList.toggle('bow', kind === 'bow');
+    this.crosshair.classList.toggle('ready', kind === 'bow' && ready);
     if (kind !== 'none') this.crosshair.style.setProperty('--p', p.toFixed(3));
     this.swordMeter.style.width = kind === 'sword' ? `${p * 100}%` : '0%';
     this.bowMeter.style.width = kind === 'bow' ? `${p * 100}%` : '0%';

@@ -152,10 +152,12 @@ export function torus(R: number, r: number, rs = 6, ts = 20, arc = TAU): THREE.B
 }
 
 /** Rotationskörper aus [radius, y]-Punkten (von unten nach oben). */
-export function lathe(pts: [number, number][], seg = 18): THREE.BufferGeometry {
+export function lathe(pts: [number, number][], seg = 18, phiStart = 0, phiLength = TAU): THREE.BufferGeometry {
   return new THREE.LatheGeometry(
     pts.map(([r, y]) => new THREE.Vector2(Math.max(0, r), y)),
     seg,
+    phiStart,
+    phiLength,
   );
 }
 

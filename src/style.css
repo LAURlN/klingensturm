@@ -512,6 +512,19 @@ canvas {
   opacity: 1;
 }
 
+.crosshair.bow.charging:not(.ready) .ring {
+  opacity: 0.5;
+}
+
+.crosshair.bow.ready .ring {
+  filter: drop-shadow(0 0 9px rgba(111, 231, 200, 0.9));
+}
+
+.crosshair.bow.ready .dot {
+  background: #8ff2e0;
+  box-shadow: 0 0 9px rgba(111, 231, 200, 0.95);
+}
+
 .crosshair .hitmark {
   position: absolute;
   left: -10px;

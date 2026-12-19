@@ -827,7 +827,7 @@ export class Game {
     const chargingSword = p.swordCharge > 0.002;
     const kind = chargingSword ? 'sword' : p.bowDrawing ? 'bow' : 'none';
     const ratio = chargingSword ? p.swordCharge : p.bowDrawing ? p.bowCharge : 0;
-    this.ui.setCharge(kind, ratio);
+    this.ui.setCharge(kind, ratio, kind === 'bow' && p.rangedReady);
     this.ui.setDashReady(p.dashCdT <= 0);
     this.ui.setWeapons(p.inventory, p.meleeIdx, p.rangedIdx);
     if (this.boss && !this.boss.dead) {

@@ -24,7 +24,7 @@ Produktions-Build: `npm run build`, Vorschau davon: `npm run preview`.
 | `W` `A` `S` `D` / Pfeiltasten | Bewegen (relativ zur Kamera) |
 | Maus | Umsehen & Zielen (Pointer Lock) |
 | Linke Maustaste | Aktive **Nahkampfwaffe** – Klick = Kombo (schlägt schon beim Drücken), **gedrückt halten** und loslassen = Spezialangriff der Waffe |
-| Rechte Maustaste | Aktive **Fernkampfwaffe** – **gedrückt halten** lädt auf (Dauerfeuerwaffen schießen solange gehalten). Beim Zielen Schulterblick, Fadenkreuz frei nach oben/unten |
+| Rechte Maustaste | Aktive **Fernkampfwaffe** – **gedrückt halten** lädt auf; erst ab halber Spannung löst Loslassen einen Schuss aus (Dauerfeuerwaffen schießen, solange gehalten wird). Beim Zielen Schulterblick, Fadenkreuz frei nach oben/unten |
 | `1` … `9`, `0` | Waffe aus Slot 1–10 ausrüsten (Nahkampf → Linksklick, Fernkampf → Rechtsklick) |
 | Mausrad | Kameraabstand ändern |
 | `Shift` / `Leertaste` | Sprint-Ausweichen mit kurzer Unverwundbarkeit, im letzten Moment = perfektes Ausweichen |

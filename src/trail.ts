@@ -74,7 +74,7 @@ export class WeaponTrail {
 
         void main() {
           float age = clamp(vUv.x, 0.0, 1.0);
-          float v = vUv.y;
+          float v = clamp(vUv.y, 0.0, 1.0);
           float fade = pow(1.0 - age, 1.5);
           // nach hinten läuft das Band zur Spitze hin zusammen
           float inner = smoothstep(age * 0.85, age * 0.85 + 0.3, v);

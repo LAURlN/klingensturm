@@ -51,8 +51,9 @@ float noise(vec2 p) {
 }
 
 void main() {
-  float u = vUv.x;
-  float v = vUv.y;
+  // geklemmt: an Kanten laufen die UVs leicht aus [0,1], pow() mit negativer Basis wäre NaN
+  float u = clamp(vUv.x, 0.0, 1.0);
+  float v = clamp(vUv.y, 0.0, 1.0);
   float a = 0.0;
   float hot = 0.0;
   if (uMode < 1.5) {
@@ -83,7 +84,7 @@ void main() {
     float n = noise(vec2(u * 46.0 + uSeed, v * 3.0 - uProg * 4.0));
     float edge = smoothstep(0.82, 0.95, v) * (1.0 - smoothstep(0.96, 1.0, v));
     float veil = pow(v, 3.0) * (1.0 - smoothstep(0.93, 1.0, v)) * (0.25 + 0.75 * n);
-    a = (edge + veil * 0.55) * pow(1.0 - uProg, 1.4);
+    a = (edge + veil * 0.55) * pow(max(0.0, 1.0 - uProg), 1.4);
     hot = edge * (1.0 - uProg);
   } else {
     // Warnfläche: füllt sich von innen, Rand pulsiert

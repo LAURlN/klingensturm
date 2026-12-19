@@ -72,7 +72,8 @@ uniform float uAlpha;
 uniform float uTime;
 varying vec2 vUv;
 void main() {
-  float fade = pow(1.0 - vUv.y, 2.2);
+  // geklemmt: an Kanten läuft vUv leicht über 1, pow() mit negativer Basis wäre NaN
+  float fade = pow(1.0 - clamp(vUv.y, 0.0, 1.0), 2.2);
   float streak = 0.55 + 0.45 * sin(vUv.x * 62.83 + sin(vUv.x * 25.13) * 2.0 + uTime * 9.0) * sin(vUv.y * 9.0 - uTime * 14.0);
   float a = fade * streak * uAlpha;
   gl_FragColor = vec4(uColor * (1.6 + fade), a);

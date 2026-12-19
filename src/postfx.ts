@@ -162,12 +162,30 @@ export class PostFX {
     this.composer.addPass(new RenderPass(scene, camera));
 
     this.bloom = new UnrealBloomPass(new THREE.Vector2(w, h), 0.34, 0.3, 1.08);
+    this.guardBloom();
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
 
     this.grade = new ShaderPass(GradeShader);
     this.composer.addPass(this.grade);
     this.onResize();
+  }
+
+  /**
+   * Sicherheitsnetz: Ein einziges ungültiges Pixel (NaN/Inf) im HDR-Bild wird von
+   * den Unschärfestufen des Blooms zu einem großen schwarzen Rechteck aufgeblasen.
+   */
+  private guardBloom(): void {
+    const m = this.bloom.materialHighPassFilter;
+    const read = 'vec4 texel = texture2D( tDiffuse, vUv );';
+    if (!m.fragmentShader.includes(read)) throw new Error('Bloom-Shader hat sich geändert: NaN-Schutz greift nicht');
+    // NaN < x ist immer falsch, deshalb in dieser Richtung prüfen
+    m.fragmentShader = m.fragmentShader.replace(
+      read,
+      `${read}
+			texel.rgb = dot( texel.rgb, vec3( 1.0 ) ) < 1.0e5 ? max( texel.rgb, vec3( 0.0 ) ) : vec3( 0.0 );`,
+    );
+    m.needsUpdate = true;
   }
 
   onResize(): void {

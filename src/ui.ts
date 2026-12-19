@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { Rarity, Upgrade } from './upgrades';
 import { weaponById, type WeaponDef } from './weapons';
-import { formatTime } from './math';
+import { clamp, formatTime } from './math';
 
 type DmgKind = 'normal' | 'crit' | 'heal' | 'arrow' | 'player' | 'dot';
 
@@ -80,6 +80,13 @@ export class UI {
 
   private cards: Upgrade[] = [];
   private pickHandler: ((u: Upgrade) => void) | null = null;
+
+  /** Schutz vor versehentlicher Wahl beim Dauerklicken, siehe guard() */
+  private armed = false;
+  private downArmed = false;
+  private lastPress = 0;
+  private guardToken = 0;
+  private guardScreen: HTMLElement | null = null;
 
   private dmgPool: DmgText[] = [];
   private dmgCursor = 0;
@@ -291,13 +298,34 @@ export class UI {
     this.wpCards = $('wp-cards');
     this.wpReplace = $('wp-replace');
     this.wpSlots = $('wp-slots');
-    $('wp-back').addEventListener('click', () => this.showWpCards());
-    $('wp-skip').addEventListener('click', () => this.finishWp(null, -1));
+    window.addEventListener(
+      'mousedown',
+      () => {
+        this.notePress();
+        this.downArmed = this.armed;
+      },
+      true,
+    );
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (/^(Digit\d|Numpad\d|Space|Enter)$/.test(e.code)) this.notePress();
+      },
+      true,
+    );
+    $('wp-back').addEventListener('click', () => {
+      if (this.canClick()) this.showWpCards();
+    });
+    $('wp-skip').addEventListener('click', () => {
+      if (this.canClick()) this.finishWp(null, -1);
+    });
 
     $('btn-play').addEventListener('click', () => this.onStart?.());
     // Klick irgendwo auf den Pause-Bildschirm setzt das Spiel fort
     this.pauseScreen.addEventListener('click', () => this.onResume?.());
-    $('btn-restart').addEventListener('click', () => this.onRestart?.());
+    $('btn-restart').addEventListener('click', () => {
+      if (this.canClick()) this.onRestart?.();
+    });
     const stored = Number(readSetting('klingensturm.shake') ?? '1');
     this.shakeStrength = [0, 0.5, 1].includes(stored) ? stored : 1;
     this.showShakeLabel();
@@ -330,6 +358,8 @@ export class UI {
     }
 
     window.addEventListener('keydown', (e) => {
+      // gehaltene Tasten und Eingaben während der Sperre wählen nichts aus
+      if (e.repeat || !this.armed) return;
       if (!this.weaponScreen.classList.contains('hidden')) {
         const m = /^(?:Digit|Numpad)(\d)$/.exec(e.code);
         const replacing = !this.wpReplace.classList.contains('hidden');
@@ -352,6 +382,53 @@ export class UI {
         handler?.(u);
       }
     });
+  }
+
+  private notePress(): void {
+    this.lastPress = performance.now();
+    // Erst wer während der Sperre wirklich klickt, bekommt den Hinweis zu lesen
+    if (!this.armed) this.guardScreen?.classList.add('pressed');
+  }
+
+  /** Zählt ein Klick? Nur wenn er nach dem Entsperren begonnen hat. */
+  private canClick(): boolean {
+    return this.armed && this.downArmed;
+  }
+
+  /**
+   * Sperrt ein Auswahlfenster für `minMs` und so lange, wie noch gehämmert wird:
+   * Erst nach einer kurzen Klickpause lässt sich etwas anwählen.
+   */
+  private guard(screen: HTMLElement, minMs: number): void {
+    const QUIET = 350;
+    const token = ++this.guardToken;
+    const opened = performance.now();
+    this.armed = false;
+    this.downArmed = false;
+    screen.classList.remove('ready', 'pressed');
+    screen.classList.add('guarded');
+    this.guardScreen = screen;
+    let bar = screen.querySelector<HTMLDivElement>('.arm');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.className = 'arm';
+      bar.innerHTML = '<span>Kurz nicht klicken …</span><i></i>';
+      screen.appendChild(bar);
+    }
+    const tick = () => {
+      if (token !== this.guardToken) return;
+      const now = performance.now();
+      const until = Math.max(opened + minMs, this.lastPress + QUIET);
+      if (now >= until) {
+        this.armed = true;
+        screen.classList.remove('guarded', 'pressed');
+        screen.classList.add('ready');
+        return;
+      }
+      bar.style.setProperty('--arm', clamp(1 - (until - now) / Math.max(minMs, QUIET), 0, 1).toFixed(3));
+      requestAnimationFrame(tick);
+    };
+    tick();
   }
 
   private showShakeLabel(): void {
@@ -411,6 +488,7 @@ export class UI {
       <div class="result"><div class="v">${formatTime(time)}</div><div class="k">Zeit</div></div>
     `;
     this.deadScreen.classList.remove('hidden');
+    this.guard(this.deadScreen, 800);
   }
 
   showLevelUp(level: number, cards: Upgrade[], currentStacks: Record<string, number>, onPick: (u: Upgrade) => void): void {
@@ -430,13 +508,17 @@ export class UI {
         <span class="tag">${RARITY_LABEL[u.rarity]} · ${stacks + 1} / ${u.max > 100 ? '∞' : u.max}</span>
       `;
       el.addEventListener('click', () => {
+        if (!this.canClick()) return;
         const handler = this.pickHandler;
         this.pickHandler = null;
         handler?.(u);
       });
       this.luCards.appendChild(el);
     });
+    // die "STUFE n"-Einblendung darf nicht hinter den Karten weiterlaufen
+    this.bannerEl.classList.remove('show');
     this.levelupScreen.classList.remove('hidden');
+    this.guard(this.levelupScreen, 650);
   }
 
   // ------------------------------------------------------- Waffenauswahl
@@ -467,13 +549,16 @@ export class UI {
         <div class="wstats">${weaponStats(w)}</div>
         <span class="tag">${RARITY_LABEL[w.rarity]}</span>
       `;
-      el.addEventListener('click', () => this.chooseWeapon(w));
+      el.addEventListener('click', () => {
+        if (this.canClick()) this.chooseWeapon(w);
+      });
       this.wpCards.appendChild(el);
     });
     void meleeIdx;
     void rangedIdx;
     this.showWpCards();
     this.weaponScreen.classList.remove('hidden');
+    this.guard(this.weaponScreen, 650);
   }
 
   private showWpCards(): void {
@@ -495,12 +580,18 @@ export class UI {
       const el = document.createElement('div');
       el.className = `wp-slot ${old.cat}${allowed ? '' : ' locked'}`;
       el.innerHTML = `<span class="k">${i === 9 ? 0 : i + 1}</span><span class="i">${old.icon}</span><span class="n">${old.name}</span>`;
-      if (allowed) el.addEventListener('click', () => this.pickReplace(i));
+      if (allowed) {
+        el.addEventListener('click', () => {
+          if (this.canClick()) this.pickReplace(i);
+        });
+      }
       else el.title = 'Letzte Waffe dieser Art – kann nicht ersetzt werden';
       this.wpSlots.appendChild(el);
     });
     this.wpCards.classList.add('hidden');
     this.wpReplace.classList.remove('hidden');
+    // Doppelklick auf die Karte darf nicht gleich einen Platz ersetzen
+    this.guard(this.weaponScreen, 300);
   }
 
   private pickReplace(i: number): void {

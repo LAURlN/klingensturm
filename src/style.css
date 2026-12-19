@@ -820,6 +820,7 @@ canvas {
   background: radial-gradient(ellipse at 50% 40%, rgba(10, 13, 20, 0.55), rgba(4, 5, 9, 0.92) 75%);
   backdrop-filter: blur(3px);
   padding: 32px;
+  animation: fadeIn 0.14s ease-out;
 }
 
 .screen::before {
@@ -1011,7 +1012,7 @@ canvas {
   transition: transform 0.16s ease, border-color 0.16s, box-shadow 0.16s;
   position: relative;
   overflow: hidden;
-  animation: cardIn 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
+  animation: cardIn 0.32s cubic-bezier(0.17, 0.84, 0.32, 1.28) backwards;
 }
 
 .card::before {
@@ -1023,23 +1024,89 @@ canvas {
 }
 
 .card:nth-child(2) {
-  animation-delay: 0.07s;
+  animation-delay: 0.05s;
 }
 .card:nth-child(3) {
-  animation-delay: 0.14s;
+  animation-delay: 0.1s;
 }
 
+/* Karten knallen rein: nach wenigen Frames voll deckend, dann federn sie aus */
 @keyframes cardIn {
   from {
     opacity: 0;
-    transform: translateY(20px) scale(0.97);
+    transform: translateY(54px) scale(0.86);
   }
+  28% {
+    opacity: 1;
+  }
+}
+
+/* Lichtstreif, sobald gewählt werden darf */
+.card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(105deg, transparent 36%, rgba(255, 236, 190, 0.22) 50%, transparent 64%);
+  transform: translateX(-105%);
+}
+.ready .card::after {
+  transform: translateX(105%);
+  transition: transform 0.45s ease-out;
+}
+.ready .card {
+  border-color: color-mix(in srgb, var(--rarity, #e8c37a) 62%, transparent);
 }
 
 .card:hover {
   transform: translateY(-6px);
   border-color: var(--rarity, #e8c37a);
   box-shadow: 0 30px 70px rgba(0, 0, 0, 0.6), 0 0 40px rgba(232, 195, 122, 0.1);
+}
+
+/* Sperre nach dem Öffnen eines Auswahlfensters (Schutz beim Dauerklicken):
+   alles sieht voll aus, reagiert nur noch nicht – angezeigt wird das allein vom Balken */
+.guarded .card,
+.guarded .wp-slot,
+.guarded .btn {
+  cursor: default;
+}
+.guarded .card:hover {
+  transform: none;
+  border-color: rgba(232, 195, 122, 0.3);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+.guarded .btn:hover,
+.guarded .wp-slot:hover {
+  transform: none;
+  filter: none;
+}
+
+.arm {
+  margin-top: 24px;
+  width: 240px;
+  text-align: center;
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: rgba(214, 200, 172, 0.75);
+  visibility: hidden;
+}
+.guarded .arm {
+  visibility: visible;
+}
+.arm span {
+  visibility: hidden;
+}
+.pressed .arm span {
+  visibility: visible;
+}
+.arm i {
+  display: block;
+  margin-top: 8px;
+  height: 3px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #e8c37a calc(var(--arm, 0) * 100%), rgba(232, 195, 122, 0.18) 0);
 }
 
 .card .icon {

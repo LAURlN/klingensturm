@@ -94,6 +94,8 @@ export class Game {
   private boss: Enemy | null = null;
   private bossName = '';
   private pendingWeaponPick = false;
+  /** Restzeit des Zeitlupen-Moments vor einem Auswahlfenster */
+  private modalT = 0;
 
   private menuTime = 0;
   private deadT = 0;
@@ -267,12 +269,35 @@ export class Game {
     this.state = 'playing';
   }
 
+  /**
+   * Kurzer Zeitlupen-Moment, bevor ein Auswahlfenster aufgeht: Man bekommt den
+   * Aufstieg mit und klickt nicht mitten im Kampf in eine Karte hinein.
+   */
+  private beginModalMoment(): void {
+    const p = this.player.pos;
+    if (this.player.pendingLevels > 0) {
+      this.modalT = 0.85;
+      this.timeCtl.slowMo(1.4, 0.12);
+      this.audio.levelUp();
+      this.ui.banner(`STUFE ${this.player.level}`, 'Aufgestiegen');
+      this.effects.beam(p, 0xffc860, 0.8, 6.5, 0.9);
+      this.effects.ring(p, 0xffe2a0, 0.4, 5.5, 0.7, 0.95, true);
+      this.effects.embers(p, 0xffd880, 36, 1.3, 4);
+      this.screenFlash(0xffe2a0, 0.16);
+      this.punch(-2.5);
+    } else {
+      this.modalT = 0.85;
+      this.timeCtl.slowMo(1.3, 0.22);
+    }
+    // Spielzeit läuft stark verlangsamt, diese Spanne deckt den ganzen Moment ab
+    this.player.invuln = Math.max(this.player.invuln, 0.6);
+  }
+
   private openLevelUp(): void {
     this.state = 'levelup';
     this.player.cancelActions();
     this.ui.setCharge('none', 0);
     this.input.unlock();
-    this.audio.levelUp();
     this.showNextLevelUp();
   }
 
@@ -347,6 +372,7 @@ export class Game {
     if (this.state === 'dead') return;
     this.state = 'dead';
     this.deadT = 0;
+    this.modalT = 0;
     this.deathShown = false;
     this.player.cancelActions();
     this.ui.hideLevelUp();
@@ -869,10 +895,14 @@ export class Game {
         this.world.update(t.world, this.player.pos, this.camera.position);
         this.ui.updateDamage(dt, this.camera);
 
-        if (this.player.pendingLevels > 0) {
-          this.openLevelUp();
-        } else if (this.pendingWeaponPick) {
-          this.openWeaponPick();
+        if (this.modalT > 0) {
+          this.modalT -= dt;
+          if (this.modalT <= 0) {
+            if (this.player.pendingLevels > 0) this.openLevelUp();
+            else if (this.pendingWeaponPick) this.openWeaponPick();
+          }
+        } else if (this.player.pendingLevels > 0 || this.pendingWeaponPick) {
+          this.beginModalMoment();
         }
         break;
       }

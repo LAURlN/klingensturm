@@ -56,29 +56,32 @@ void main() {
   float v = clamp(vUv.y, 0.0, 1.0);
   float a = 0.0;
   float hot = 0.0;
-  if (uMode < 1.5) {
-    // Kopf schnellt durch, Schweif zieht nach
+  if (uMode < 0.5) {
+    // Genau eine saubere Sichel: Kopf schnellt durch, Schweif zieht nach, beide Enden spitz
+    float head = min(1.0, uProg / 0.34);
+    head = 1.0 - pow(1.0 - head, 3.0);
+    float tail = smoothstep(0.16, 1.0, uProg);
+    float k = clamp((u - tail) / max(head - tail, 0.001), 0.0, 1.0);
+    float thick = pow(max(0.0, sin(pow(k, 0.8) * 3.14159)), 0.7) * step(tail, u) * step(u, head);
+    float body = smoothstep(0.97 - thick * 0.9, 0.97, v);
+    body = body * body * (1.0 - smoothstep(0.965, 0.995, v));
+    float inner = 0.965 - thick * 0.085;
+    float edge = smoothstep(inner - 0.035, inner, v) * (1.0 - smoothstep(0.975, 0.997, v));
+    float streak = 0.82 + 0.18 * noise(vec2(v * 7.0 + uSeed, u * 1.5));
+    a = (body * 0.62 * streak + edge) * smoothstep(0.0, 0.18, thick) * (1.0 - smoothstep(0.62, 1.0, uProg));
+    hot = edge * (1.0 - smoothstep(0.35, 0.8, uProg));
+  } else if (uMode < 1.5) {
+    // Stichstrahl: heller Kern, weiche Flanken
     float head = min(1.0, uProg / 0.34);
     head = 1.0 - pow(1.0 - head, 3.0);
     float tail = smoothstep(0.12, 1.0, uProg) * 1.15 - 0.32;
     float along = (1.0 - smoothstep(head - 0.015, head + 0.015, u)) * smoothstep(tail, tail + 0.5, u);
     float lead = smoothstep(head - 0.55, head, u);
-    float streak = smoothstep(0.32, 0.78, noise(vec2(u * 4.0 - uProg * 2.5 + uSeed, v * 19.0)));
-    float edge;
-    float body;
-    if (uMode < 0.5) {
-      edge = smoothstep(0.78, 0.92, v) * (1.0 - smoothstep(0.95, 1.0, v));
-      body = pow(v, 2.2) * (1.0 - smoothstep(0.9, 1.0, v));
-    } else {
-      float c = 1.0 - abs(v - 0.5) * 2.0;
-      edge = smoothstep(0.62, 0.95, c);
-      body = c;
-    }
-    a = along * (body * (0.3 + 0.7 * streak) * (0.45 + 0.55 * lead) + edge * (0.55 + 0.45 * lead));
-    float grain = noise(vec2(u * 13.0 + uSeed * 3.0, v * 8.0));
-    a *= smoothstep(uProg * 1.25 - 0.55, uProg * 1.25 - 0.3, grain + (1.0 - uProg) * 0.55);
-    a *= smoothstep(0.0, 0.1, u);
-    hot = edge * (0.35 + 0.65 * lead) * (1.0 - smoothstep(0.35, 0.8, uProg));
+    float c = 1.0 - abs(v - 0.5) * 2.0;
+    float core = smoothstep(0.62, 0.95, c);
+    a = along * (c * c * (0.35 + 0.35 * lead) + core * (0.55 + 0.45 * lead));
+    a *= smoothstep(0.0, 0.1, u) * (1.0 - smoothstep(0.65, 1.0, uProg));
+    hot = core * (0.35 + 0.65 * lead) * (1.0 - smoothstep(0.35, 0.8, uProg));
   } else if (uMode < 2.5) {
     // Schockwelle: scharfe Außenkante, weicher Schleier nach innen
     float n = noise(vec2(u * 46.0 + uSeed, v * 3.0 - uProg * 4.0));
@@ -222,8 +225,8 @@ export class Shapes {
     s.mesh.position.copy(pos);
     s.mesh.rotation.order = 'YXZ';
     if (o.vertical) {
-      // Bogen in der senkrechten Ebene (Überkopfhieb)
-      s.mesh.rotation.set(0, yaw, Math.PI / 2);
+      // Überkopfhieb: fast senkrecht, leicht gekippt, sonst sieht man ihn von hinten nur als Strich
+      s.mesh.rotation.set(0, yaw, Math.PI / 2 - (o.roll ?? 0.5));
     } else {
       s.mesh.rotation.set(o.tilt ?? 0, yaw, o.roll ?? 0);
     }

@@ -1,3 +1,4 @@
+import { Cape } from './cape';
 import * as THREE from 'three';
 import type { Game } from './game';
 import type { HitKind } from './effects';
@@ -7,7 +8,6 @@ import {
   box,
   cone,
   cyl,
-  deform,
   ell,
   folds,
   inside,
@@ -22,7 +22,6 @@ import {
   type Surf,
   type V3,
 } from './models';
-import { fbm } from './noise';
 import type { Enemy } from './enemies';
 import { makeGlowTexture } from './textures';
 import { WeaponTrail } from './trail';
@@ -171,6 +170,9 @@ export const BASE_STATS: PlayerStats = {
 };
 
 
+/** Spezialangriffe, die keinen eigenen Schwungbogen zeichnen – nur sie bekommen die Klingenspur */
+const BLADE_TRAIL = new Set<HeavyKind | 'quick'>(['slam', 'firewave', 'frostnova', 'storm']);
+
 export class Player {
   readonly group = new THREE.Group();
   readonly pos = new THREE.Vector3();
@@ -253,7 +255,7 @@ export class Player {
   private armL = new THREE.Group();
   private legL = new THREE.Group();
   private legR = new THREE.Group();
-  private cape = new THREE.Group();
+  private cape = new Cape();
   private swordMesh = new THREE.Group();
   private swordGlow!: THREE.Sprite;
   private bowGroup = new THREE.Group();
@@ -264,14 +266,15 @@ export class Player {
   private stringTop!: THREE.Mesh;
   private stringBot!: THREE.Mesh;
   private bodyMat!: THREE.MeshStandardMaterial;
-  private capeMat!: THREE.MeshStandardMaterial;
   private foreL = new THREE.Group();
   private foreR = new THREE.Group();
   private shinL = new THREE.Group();
   private shinR = new THREE.Group();
   private head!: THREE.Group;
-  private capeMesh!: THREE.Mesh;
-  private capeBase!: Float32Array;
+  /** Untergrund unter dem Spieler (für Umhang und Sprung) */
+  private groundY = 0;
+  private slopeX = 0;
+  private slopeZ = 0;
 
   private tmpMove = new THREE.Vector3();
   private tmpV = new THREE.Vector3();
@@ -282,6 +285,9 @@ export class Player {
     scene.add(this.group);
     this.group.position.copy(this.pos);
     this.group.rotation.y = this.yaw;
+    scene.add(this.cape.group);
+    this.group.updateMatrixWorld(true);
+    this.cape.reset(this.rig.matrixWorld);
   }
 
   // ------------------------------------------------------------ Modell
@@ -304,7 +310,6 @@ export class Player {
     const eye: Surf = { c: 0x9ffbea, r: 0.3, e: 0.7, v: 0 };
 
     this.bodyMat = makeCharMaterial(0x8fd8ff, 0.55, THREE.FrontSide, 0.55);
-    this.capeMat = makeCharMaterial(0xff8a7a, 0.32, THREE.DoubleSide, 0.42);
     const R = new Rig(this.bodyMat, true);
 
     // ---- Rumpf, Gürtel, Waffenrock
@@ -415,35 +420,10 @@ export class Player {
       shinJ.add(s);
     }
 
-    // ---- Umhang (Stoffsimulation light: Vertices werden pro Frame verformt)
-    this.cape.position.set(0, 1.55, -0.21);
-    g.add(this.cape);
-    const capePlane = new THREE.PlaneGeometry(0.74, 1.12, 6, 12);
-    capePlane.translate(0, -0.56, 0);
-    deform(capePlane, (v) => {
-      const t = -v.y / 1.12;
-      v.x *= 1 + t * 0.35;
-      v.z = -(v.x * v.x) * 0.45 - t * 0.02;
-      if (t > 0.9) v.y += (fbm(v.x * 9, 1.7, 2, 3) - 0.5) * 0.12;
-    });
-    const capeGeo = new Kit().add(capePlane, crimson).build();
-    // dunklere Innenseite/Saum über Vertexfarben
-    const cc = capeGeo.attributes.color as THREE.BufferAttribute;
-    const cp = capeGeo.attributes.position as THREE.BufferAttribute;
-    for (let i = 0; i < cc.count; i++) {
-      const k = 1 - Math.min(1, -cp.getY(i) / 1.12) * 0.35;
-      cc.setXYZ(i, cc.getX(i) * k, cc.getY(i) * k, cc.getZ(i) * k);
-    }
-    this.capeBase = (cp.array as Float32Array).slice();
-    this.capeMesh = new THREE.Mesh(capeGeo, this.capeMat);
-    this.capeMesh.castShadow = true;
-    this.capeMesh.frustumCulled = false;
-    this.cape.add(this.capeMesh);
-    this.cape.add(
-      new THREE.Mesh(
-        new Kit().add(box(0.5, 0.08, 0.06, 0.02), crimsonD, { p: [0, 0.0, 0.02] }).addMirrored(() => sphere(0.035, 10, 8), gold, { p: [0.2, 0.0, 0.06] }).build(),
-        this.bodyMat,
-      ),
+    // ---- Spangen, an denen der Umhang hängt (der Stoff selbst: cape.ts)
+    R.mesh(
+      g,
+      new Kit().add(box(0.46, 0.06, 0.05, 0.02), crimsonD, { p: [0, 1.55, -0.19] }).addMirrored(() => sphere(0.035, 10, 8), gold, { p: [0.22, 1.545, -0.2] }),
     );
 
     // ---- Waffenhalter (Arme drehen in der Reihenfolge Gieren → Heben → Abspreizen)
@@ -498,14 +478,13 @@ export class Player {
     this.updateBowString(-0.21);
 
     // Halter auf dem Rücken
-    this.bowBack.position.set(0.04, 1.28, -0.32);
+    this.bowBack.position.set(0.04, 1.24, -0.26);
     this.bowBack.rotation.set(0.12, 0, 0.55);
     g.add(this.bowBack);
 
     // Ruhepose
     this.armR.rotation.set(-0.15, 0, 0.1);
     this.armL.rotation.set(0, 0, -0.1);
-    this.cape.rotation.x = 0.1;
   }
 
   /** Sehne als zwei Segmente von den Bogenspitzen zur Pfeilnocke. */
@@ -532,14 +511,14 @@ export class Player {
       const k = Math.max(0, this.hurtFlash / 0.18) * 0.55;
       this.bodyMat.emissive.setRGB(0.9 * k, 0.1 * k, 0.1 * k);
       this.bodyMat.emissiveIntensity = 1;
-      this.capeMat.emissive.setRGB(0.9 * k, 0.1 * k, 0.1 * k);
-      this.capeMat.emissiveIntensity = 1;
+      this.cape.flash(k);
     }
 
     if (this.dead) {
       this.rig.rotation.x = damp(this.rig.rotation.x, -1.35, 6, dt);
       this.rig.position.y = damp(this.rig.position.y, 0.25, 5, dt);
       this.group.position.copy(this.pos);
+      this.updateCape(dt, false);
       return;
     }
 
@@ -628,6 +607,11 @@ export class Player {
     this.updateRanged(dt, input, game);
     game.world.resolve(this.pos, 0.45);
     this.pos.y = game.world.heightAt(this.pos.x, this.pos.z);
+
+    const w = game.world;
+    this.groundY = w.heightAt(this.pos.x, this.pos.z);
+    this.slopeX = (w.heightAt(this.pos.x + 0.6, this.pos.z) - this.groundY) / 0.6;
+    this.slopeZ = (w.heightAt(this.pos.x, this.pos.z + 0.6) - this.groundY) / 0.6;
 
     this.group.position.copy(this.pos);
     this.animate(dt);
@@ -745,6 +729,27 @@ export class Player {
       else if (r.pose === 'throw') root.position.set(0, -0.1, 0);
       if (r.pose === 'staff') root.scale.setScalar(0.85);
     }
+    this.fitCape();
+  }
+
+  /** Misst, wie weit die Rückenwaffe absteht, damit der Umhang darüber fällt. */
+  private fitCape(): void {
+    this.rig.updateWorldMatrix(true, true);
+    const toRig = this.rig.matrixWorld.clone().invert();
+    const m = new THREE.Matrix4();
+    const v = new THREE.Vector3();
+    let depth = 0.31;
+    this.bowBack.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      m.multiplyMatrices(toRig, mesh.matrixWorld);
+      const pos = mesh.geometry.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        v.fromBufferAttribute(pos, i).applyMatrix4(m);
+        if (v.y > 0.6 && v.y < 1.5 && Math.abs(v.x) < 0.42) depth = Math.max(depth, -v.z + 0.035);
+      }
+    });
+    this.cape.backDepth = Math.min(0.42, depth);
   }
 
   /** Wechselt auf den Inventarplatz `i` (Zahlentasten). */
@@ -1015,44 +1020,33 @@ export class Player {
     const follow = P;
     const arc = (from: number, to: number, inner: number, outer: number, roll: number, color: number, dur: number, boost: number, alpha = 1) =>
       shapes.arc(chest, yaw, from, to, inner, outer, { color, dur, boost, alpha, roll, follow, offsetY: 1.15 });
+    // Pro Hieb genau eine Form – die Klingenspur bleibt dabei aus, sonst wirkt alles doppelt
     switch (a.style) {
       case 'slash':
         if (a.finisher) {
-          shapes.arc(chest, yaw, 2.4, -0.55, range * 0.35, range * 1.2, { color: col, dur: 0.3, boost: 2.18, vertical: true, follow, offsetY: 1.2 });
-          shapes.arc(chest, yaw, 2.4, -0.55, range * 0.85, range * 1.24, { color: 0xffffff, dur: 0.2, boost: 2.04, vertical: true, follow, offsetY: 1.2 });
+          shapes.arc(chest, yaw, 2.2, -0.55, range * 0.3, range * 0.95, { color: col, dur: 0.3, boost: 1.8, vertical: true, follow, offsetY: 1.1 });
         } else {
-          arc(1.55 * s, -1.55 * s, range * 0.3, range * 1.1, s * 0.22, col, 0.25, 1.9);
-          arc(1.5 * s, -1.5 * s, range * 0.86, range * 1.12, s * 0.22, 0xffffff, 0.15, 1.45, 0.7);
+          arc(1.55 * s, -1.55 * s, range * 0.34, range * 1.1, s * 0.22, col, 0.25, 1.8);
         }
         break;
       case 'thrust': {
         const len = range * (a.finisher ? 1.45 : 1.1);
-        shapes.streak(chest, yaw, 0.5, len, a.finisher ? 1.5 : 0.7, { color: col, dur: a.finisher ? 0.3 : 0.2, boost: 2.04 });
-        shapes.streak(chest, yaw, 0.8, len * 1.05, 0.28, { color: 0xffffff, dur: 0.15, boost: 2.18 });
-        shapes.streak(chest, yaw, 0.5, len, a.finisher ? 1.0 : 0.55, { color: col, dur: 0.2, boost: 1.36, roll: Math.PI / 2 });
+        shapes.streak(chest, yaw, 0.5, len, a.finisher ? 1.5 : 0.75, { color: col, dur: a.finisher ? 0.3 : 0.2, boost: 2.0 });
         break;
       }
       case 'sweep':
-        if (a.finisher) {
-          arc(Math.PI * s, -Math.PI * s, range * 0.3, range * 1.2, 0, col, 0.36, 2.16);
-          arc(Math.PI * s, -Math.PI * s, range * 0.9, range * 1.24, 0, 0xffffff, 0.24, 1.69, 0.8);
-        } else {
-          arc(2.2 * s, -2.2 * s, range * 0.32, range * 1.1, s * 0.16, col, 0.3, 2.02);
-          arc(2.15 * s, -2.15 * s, range * 0.86, range * 1.13, s * 0.16, 0xffffff, 0.18, 1.56, 0.7);
-        }
+        if (a.finisher) arc(Math.PI * s, -Math.PI * s, range * 0.36, range * 1.22, 0, col, 0.38, 1.9);
+        else arc(2.2 * s, -2.2 * s, range * 0.36, range * 1.11, s * 0.16, col, 0.3, 1.8);
         break;
       case 'smash':
         shapes.arc(chest, yaw, 2.5, -0.5, range * 0.3, range * (a.finisher ? 1.2 : 1), { color: col, dur: 0.28, boost: 1.90, vertical: true, follow, offsetY: 1.25 });
         break;
       case 'dual':
         if (a.finisher) {
-          for (const r of [0.75, -0.75]) {
-            arc(1.6 * Math.sign(r), -1.6 * Math.sign(r), range * 0.3, range * 1.25, r, col, 0.3, 2.16);
-            arc(1.55 * Math.sign(r), -1.55 * Math.sign(r), range * 0.95, range * 1.3, r, 0xffffff, 0.18, 1.82, 0.8);
-          }
+          // zwei Klingen, zwei Bögen als Kreuz
+          for (const r of [0.75, -0.75]) arc(1.6 * Math.sign(r), -1.6 * Math.sign(r), range * 0.34, range * 1.25, r, col, 0.3, 1.9);
         } else {
-          shapes.streak(chest, yaw + s * 0.22, 0.4, range * 1.1, 0.42, { color: col, dur: 0.16, boost: 2.04, roll: s * 0.8 });
-          arc(1.1 * s, -0.5 * s, range * 0.5, range * 1.05, s * 0.6, col, 0.18, 1.73, 0.8);
+          arc(1.3 * s, -0.8 * s, range * 0.42, range * 1.08, s * 0.6, col, 0.18, 1.8);
         }
         break;
     }
@@ -1100,7 +1094,7 @@ export class Player {
         this.meleeHit(game, r, -2, m.heavyMult * a.scale, 7 * this.stats.knockback, false, { kind: 'slash', swipe: 1, power: 0.7 });
         const yaw = this.yaw + this.spinAngle;
         this.tmpB.set(this.pos.x, this.pos.y + 1.1, this.pos.z);
-        game.effects.shapes.arc(this.tmpB, yaw, Math.PI, -Math.PI, r * 0.4, r * 1.08, { color: this.meleeDef.color, dur: 0.26, boost: 2.2, alpha: 0.8, follow: this.pos, offsetY: 1.1 });
+        game.effects.shapes.arc(this.tmpB, yaw, Math.PI, -Math.PI, r * 0.4, r * 1.08, { color: this.meleeDef.color, dur: 0.19, boost: 1.8, alpha: 0.85, follow: this.pos, offsetY: 1.1 });
         game.effects.dust(this.pos, 3, 1.1);
         game.audio.swing(0, false, 'sweep');
       }
@@ -1219,7 +1213,6 @@ export class Player {
         this.meleeHit(game, r, -2, (m.heavyMult * s) / (a.kind === 'chainwhirl' ? 1.6 : 1), (a.kind === 'whirl' ? 13 : 22) * kb, true, { kind: 'slash', swipe: 1, launch: 6, power: 1.3, set: a.hitSet });
         const dir = idx % 2 === 0 ? 1 : -1;
         shapes.arc(chest, this.attackYaw, -Math.PI * dir, Math.PI * dir, r * 0.58, r * 1.05, { color: def.color, dur: 0.36, boost: 1.25, alpha: 0.7, follow: P, offsetY: 1.1 });
-        shapes.arc(chest, this.attackYaw, -Math.PI * dir + 0.5, Math.PI * dir + 0.5, r * 0.78, r * 1.08, { color: 0xffffff, dur: 0.22, boost: 0.95, follow: P, offsetY: 0.95, alpha: 0.5 });
         game.effects.ring(ground, def.color, 0.6, r * 1.15, 0.5, 0.8, true);
         game.effects.dust(P, 16, r * 0.45, 0x9a8670, 1.4);
         game.effects.sparks(chest, 0, 0.2, 0, def.color, 30, 12, 1);
@@ -1258,7 +1251,6 @@ export class Player {
       case 'lunge': {
         this.meleeHit(game, range, Math.cos(0.6), m.heavyMult * s, 12 * kb, true, { kind: 'pierce', launch: 6, power: 1.3 });
         shapes.streak(chest, this.attackYaw, -5.5, range * 1.2, 1.6, { color: def.color, dur: 0.34, boost: 2.10 });
-        shapes.streak(chest, this.attackYaw, -3, range * 1.3, 0.4, { color: 0xffffff, dur: 0.22, boost: 2.24 });
         this.tmpB.set(P.x + fx * range, P.y + 0.15, P.z + fz * range);
         game.effects.ring(this.tmpB, def.color, 0.3, 3.2, 0.4, 0.9, true);
         game.shake(0.45);
@@ -1291,7 +1283,6 @@ export class Player {
         const yaw = Math.atan2(fx, fz);
         this.tmpB.set(a.from.x, a.from.y + 1.1, a.from.z);
         shapes.streak(this.tmpB, yaw, 0, len + 1.5, 1.5, { color: def.color, dur: 0.42, boost: 2.10 });
-        shapes.streak(this.tmpB, yaw, 0, len + 2, 0.3, { color: 0xffffff, dur: 0.3, boost: 2.52 });
         this.tmpA.set(a.to.x, a.to.y + 1.1, a.to.z);
         game.effects.bolt(this.tmpB, this.tmpA, def.color, 0.05, 0.3);
         if (n > 0) {
@@ -1722,10 +1713,6 @@ export class Player {
     this.rig.rotation.x = dashing ? 0.35 : 0.07 * speedFactor;
     this.rig.rotation.z = Math.sin(this.walkPhase) * 0.025 * speedFactor;
 
-    // Umhang
-    this.cape.rotation.x = 0.1 + speedFactor * 0.22 + Math.sin(t * 2.7) * 0.025 + (dashing ? 0.35 : 0);
-    this.cape.rotation.z = Math.sin(this.walkPhase) * 0.04 + Math.sin(t * 1.6) * 0.015;
-    this.animateCape(t, speedFactor, dashing);
     // Kopf: leichtes Mitschwingen, beim Zielen in Zielrichtung neigen
     this.head.rotation.x = this.bowDrawing ? -this.aimPitch * 0.6 : Math.sin(t * 1.7) * 0.03;
     this.head.rotation.y = Math.sin(this.walkPhase) * 0.05 * speedFactor;
@@ -1736,7 +1723,7 @@ export class Player {
     if (this.atk) {
       const res = this.attackPose(this.atk, pose);
       Object.assign(pose, res.pose);
-      trailOn = res.trail;
+      trailOn = res.trail && this.atk.heavy && BLADE_TRAIL.has(this.atk.kind!);
     }
     // Spin-Angriffe drehen den ganzen Körper
     const a = this.atk;
@@ -1843,6 +1830,23 @@ export class Player {
     } else {
       this.trail2.update(dt, false, this.tmpA, this.tmpB);
     }
+    this.updateCape(dt, true);
+  }
+
+  private updateCape(dt: number, collide: boolean): void {
+    this.group.updateMatrixWorld(true);
+    this.cape.update(dt, this.rig.matrixWorld, {
+      ground: this.groundY,
+      slopeX: this.slopeX,
+      slopeZ: this.slopeZ,
+      originX: this.pos.x,
+      originZ: this.pos.z,
+      speed: Math.hypot(this.vel.x, this.vel.z),
+      faceX: this.facing.x,
+      faceZ: this.facing.z,
+      legBack: Math.max(0, Math.sin(this.legL.rotation.x), Math.sin(this.legR.rotation.x)),
+      collide,
+    });
   }
 
   /** Grundhaltung der Arme ohne laufenden Angriff (Laufen, Aufladen, Zielen). */
@@ -2099,26 +2103,5 @@ export class Player {
       out.lf = out.f - 0.3;
     }
     return { pose: out, trail: p >= trail[0] && p <= trail[1] };
-  }
-
-  /** Umhang-Stoff: flattert mit der Geschwindigkeit, wellt sich im Wind. */
-  private animateCape(t: number, speedFactor: number, dashing: boolean): void {
-    const pos = this.capeMesh.geometry.attributes.position as THREE.BufferAttribute;
-    const arr = pos.array as Float32Array;
-    const base = this.capeBase;
-    const lift = Math.min(1.3, speedFactor) * 0.5 + (dashing ? 0.4 : 0);
-    for (let i = 0; i < pos.count; i++) {
-      const x = base[i * 3];
-      const y = base[i * 3 + 1];
-      const z = base[i * 3 + 2];
-      const k = Math.min(1, -y / 1.12);
-      const k2 = k * k;
-      const wave = Math.sin(t * (4 + speedFactor * 5) - k * 5 + x * 4) * (0.025 + speedFactor * 0.04) * k;
-      arr[i * 3] = x + Math.sin(t * 3 + k * 3) * 0.015 * k;
-      arr[i * 3 + 1] = y + k2 * lift * 0.25;
-      arr[i * 3 + 2] = z - k2 * lift * 0.55 + wave;
-    }
-    pos.needsUpdate = true;
-    this.capeMesh.geometry.computeVertexNormals();
   }
 }

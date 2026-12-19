@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { heightAt } from '../world';
+import { GROUND_GLSL, groundUniform } from './ground';
 
 /**
  * Bodenspuren: Risse, Brandflecken, Spritzer, Schnittmarken, Frost, Runen.
@@ -202,9 +203,9 @@ const MAX_DECALS = 90;
 export class Decals {
   private tex = makeTextures();
   private list: Decal[] = [];
-  private geo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+  private geo = new THREE.PlaneGeometry(1, 1, 14, 14).rotateX(-Math.PI / 2);
+  private ground = groundUniform();
   private cursor = 0;
-  private n = new THREE.Vector3();
   private up = new THREE.Vector3(0, 1, 0);
   private q = new THREE.Quaternion();
 
@@ -221,8 +222,25 @@ export class Decals {
           polygonOffsetFactor: -6,
           polygonOffsetUnits: -6,
         });
+        const lift = { value: 0.04 };
+        mat.userData.lift = lift;
+        // jede Ecke auf die Geländeoberfläche setzen
+        mat.onBeforeCompile = (sh) => {
+          sh.uniforms.uGround = this.ground;
+          sh.uniforms.uLift = lift;
+          sh.vertexShader = sh.vertexShader
+            .replace('#include <common>', `#include <common>\nuniform float uLift;\n${GROUND_GLSL}`)
+            .replace(
+              '#include <project_vertex>',
+              `vec4 gw = modelMatrix * vec4(transformed, 1.0);
+              gw.y = groundY(gw.xz) + uLift;
+              vec4 mvPosition = viewMatrix * gw;
+              gl_Position = projectionMatrix * mvPosition;`,
+            );
+        };
         const mesh = new THREE.Mesh(this.geo, mat);
         mesh.renderOrder = 2;
+        mesh.frustumCulled = false;
         this.scene.add(mesh);
         d = { mesh, mat, active: false, t: 0, life: 1, opacity: 1, size: 1, fadeIn: 0, spin: 0, grow: false };
         this.list.push(d);
@@ -247,13 +265,10 @@ export class Decals {
     d.fadeIn = o.fadeIn ?? 0.03;
     d.spin = o.spin ?? 0;
     d.grow = o.grow ?? false;
-    // Geländeneigung übernehmen
-    const e = Math.max(0.5, size * 0.3);
-    this.n.set(heightAt(x - e, z) - heightAt(x + e, z), 2 * e, heightAt(x, z - e) - heightAt(x, z + e)).normalize();
-    d.mesh.quaternion.setFromUnitVectors(this.up, this.n);
+    d.mat.userData.lift.value = 0.04 + Math.random() * 0.025;
     this.q.setFromAxisAngle(this.up, o.yaw ?? Math.random() * Math.PI * 2);
-    d.mesh.quaternion.multiply(this.q);
-    d.mesh.position.set(x, heightAt(x, z) + 0.035 + Math.random() * 0.02, z);
+    d.mesh.quaternion.copy(this.q);
+    d.mesh.position.set(x, heightAt(x, z), z);
     d.mesh.scale.set(size, 1, size);
     d.mesh.visible = true;
     d.mat.opacity = 0;

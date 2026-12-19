@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { clamp } from '../math';
+import { GROUND_GLSL, groundUniform, surfaceHeight } from './ground';
 
 /**
  * Shader-Formen: Schnittbogen (fegt entlang der Schlagrichtung, heiße Kante,
@@ -13,7 +14,9 @@ uniform float uA1;
 uniform float uInner;
 uniform float uOuter;
 uniform float uLift;
+uniform float uHug;
 varying vec2 vUv;
+${GROUND_GLSL}
 void main() {
   vUv = uv;
   vec3 p;
@@ -29,7 +32,10 @@ void main() {
     float r = mix(uInner, uOuter, uv.y);
     p = vec3(sin(a) * r, 0.0, cos(a) * r);
   }
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+  vec4 wp = modelMatrix * vec4(p, 1.0);
+  // Bodenringe und Warnflächen folgen dem Gelände Punkt für Punkt
+  if (uHug > 0.5) wp.y = groundY(wp.xz) + 0.1;
+  gl_Position = projectionMatrix * viewMatrix * wp;
 }
 `;
 
@@ -137,12 +143,16 @@ const MAX_SHAPES = 56;
 export class Shapes {
   private list: Shape[] = [];
   private geo: THREE.BufferGeometry;
+  /** feiner unterteilt, damit sich Bodenformen auch über Kanten legen */
+  private groundGeo: THREE.BufferGeometry;
+  private ground = groundUniform();
   private base: THREE.ShaderMaterial;
   private color = new THREE.Color();
   private cursor = 0;
 
   constructor(private scene: THREE.Scene) {
     this.geo = new THREE.PlaneGeometry(1, 1, 72, 3);
+    this.groundGeo = new THREE.PlaneGeometry(1, 1, 96, 10);
     this.base = new THREE.ShaderMaterial({
       vertexShader: vertex,
       fragmentShader: fragment,
@@ -158,7 +168,12 @@ export class Shapes {
         uBoost: { value: 1 },
         uSeed: { value: 0 },
         uColor: { value: new THREE.Color() },
+        uHug: { value: 0 },
+        uGround: { value: null },
       },
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -4,
       transparent: true,
       depthWrite: false,
       side: THREE.DoubleSide,
@@ -173,6 +188,7 @@ export class Shapes {
     if (!s) {
       if (this.list.length < MAX_SHAPES) {
         const mat = this.base.clone();
+        mat.uniforms.uGround = this.ground;
         const mesh = new THREE.Mesh(this.geo, mat);
         mesh.frustumCulled = false;
         mesh.renderOrder = 5;
@@ -198,6 +214,8 @@ export class Shapes {
     s.u.uBoost.value = o.boost ?? 2;
     s.u.uSeed.value = Math.random() * 40;
     s.u.uLift.value = 0;
+    s.u.uHug.value = 0;
+    s.mesh.geometry = mode >= 2 ? this.groundGeo : this.geo;
     (s.u.uColor.value as THREE.Color).copy(this.color.setHex(o.color));
     return s;
   }
@@ -256,6 +274,7 @@ export class Shapes {
     s.u.uInner.value = r0 * 0.6;
     s.u.uOuter.value = r0;
     s.mesh.position.copy(pos);
+    this.hug(s, pos);
   }
 
   /** Warnfläche (voller Kreis oder Sektor nach vorn), füllt sich über `dur`. */
@@ -270,6 +289,12 @@ export class Shapes {
     s.mesh.rotation.y = o.yaw ?? 0;
     s.follow = o.follow ?? null;
     s.offsetY = 0.12;
+    this.hug(s, o.follow ?? pos);
+  }
+
+  /** Nur was am Boden beginnt, schmiegt sich an – Ringe in der Luft bleiben flach. */
+  private hug(s: Shape, pos: THREE.Vector3): void {
+    s.u.uHug.value = Math.abs(pos.y - surfaceHeight(pos.x, pos.z)) < 0.9 ? 1 : 0;
   }
 
   clear(): void {

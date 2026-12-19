@@ -10,7 +10,9 @@ export const MAP_RADIUS = 190;
 export const PLAY_RADIUS = 168;
 export const ARENA_RADIUS = 15.5;
 
-const TERRAIN_SIZE = 460;
+export const TERRAIN_SIZE = 460;
+/** Unterteilungen des Gelände-Meshes je Seite */
+export const TERRAIN_SEG = 256;
 
 // Farbstimmung (Abenddämmerung)
 const SUN_DIR = new THREE.Vector3(0.55, 0.3, -0.78).normalize();
@@ -364,7 +366,7 @@ export class World {
   // ------------------------------------------------------------ Terrain
   private buildTerrain(): void {
     const size = TERRAIN_SIZE;
-    const seg = 256;
+    const seg = TERRAIN_SEG;
     const geo = new THREE.PlaneGeometry(size, size, seg, seg);
     geo.rotateX(-Math.PI / 2);
     const pos = geo.attributes.position as THREE.BufferAttribute;

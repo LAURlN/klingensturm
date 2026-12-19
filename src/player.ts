@@ -1024,7 +1024,7 @@ export class Player {
     switch (a.style) {
       case 'slash':
         if (a.finisher) {
-          shapes.arc(chest, yaw, 2.2, -0.55, range * 0.3, range * 0.95, { color: col, dur: 0.3, boost: 1.8, vertical: true, follow, offsetY: 1.1 });
+          shapes.arc(chest, yaw, 2.2, -0.35, range * 0.3, range * 0.95, { color: col, dur: 0.3, boost: 1.8, vertical: true, follow, offsetY: 1.1 });
         } else {
           arc(1.55 * s, -1.55 * s, range * 0.34, range * 1.1, s * 0.22, col, 0.25, 1.8);
         }

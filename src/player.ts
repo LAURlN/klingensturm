@@ -237,6 +237,8 @@ export class Player {
   // ---- Fernkampf
   bowDrawing = false;
   bowCharge = 0;
+  /** Mindestabstand zwischen zwei Schuessen, damit Klick-Spam sich nicht lohnt */
+  private rangedCdT = 0;
   private autoT = 0;
   private throwT = -1;
   private kick = 0;
@@ -766,6 +768,7 @@ export class Player {
       this.rangedIdx = i;
       this.bowDrawing = false;
       this.bowCharge = 0;
+      this.rangedCdT = 0;
       this.equipRangedModel();
     }
     this.equipPop = 1;
@@ -1510,8 +1513,9 @@ export class Player {
       if (this.throwT > 0.32) this.throwT = -1;
     }
     this.kick = Math.max(0, this.kick - dt * 6);
+    this.rangedCdT = Math.max(0, this.rangedCdT - dt);
 
-    if (input.rightPressed && !this.dead && !(this.atk && this.atk.heavy)) {
+    if (input.rightPressed && !this.dead && !(this.atk && this.atk.heavy) && this.rangedCdT <= 0) {
       this.cancelMelee();
       this.bowDrawing = true;
       this.bowCharge = 0;
@@ -1609,6 +1613,9 @@ export class Player {
       }
     }
 
+    if (r.charge > 0) {
+      this.rangedCdT = 0.3 + (r.charge * 0.4) / Math.sqrt(this.stats.bowChargeSpeed);
+    }
     game.audio.bowShoot(full);
     game.shake(r.charge > 0 ? 0.1 + c * 0.24 : 0.04);
     game.kick(-game.aimDir.x, 0, -game.aimDir.z, r.charge > 0 ? 0.6 + c * 2 : 0.35);

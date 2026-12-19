@@ -121,6 +121,7 @@ export class ProjectileManager {
   private tmpPoint = new THREE.Vector3();
   private tmpV = new THREE.Vector3();
   private stuckTpl = new Map<ProjKind, THREE.Group>();
+  private worldStuck: { obj: THREE.Object3D; life: number }[] = [];
 
   constructor(
     private scene: THREE.Scene,
@@ -489,6 +490,32 @@ export class ProjectileManager {
         continue;
       }
 
+      // Hindernisse: Baeume, Felsen, Saeulen, Feuerschalen fangen Geschosse ab
+      const blockR = s.kind === 'arrow' || s.kind === 'bolt' ? 0.05 : Math.min(0.22, s.radius * 0.4);
+      const block = game.world.blockShot(s.prev.x, s.prev.y, s.prev.z, s.pos.x, s.pos.y, s.pos.z, blockR);
+      if (block) {
+        this.tmpPoint.set(block.x, block.y, block.z);
+        const sticks = (s.kind === 'arrow' || s.kind === 'bolt') && s.explode <= 0;
+        if (s.explode > 0 && s.pierce <= 0) {
+          this.impact(game, s, this.tmpPoint);
+        } else {
+          game.effects.sparks(this.tmpPoint, block.nx, 0.8, block.nz, s.color, 4, 5, 0.9);
+          game.effects.dust(this.tmpPoint, 2, 0.2, 0x9a8670, 0.55);
+          if (sticks) {
+            this.tmpDir.copy(s.vel).normalize();
+            const obj = this.buildStuck(s.kind);
+            obj.position.copy(this.tmpPoint).addScaledVector(this.tmpDir, -0.06);
+            obj.quaternion.setFromUnitVectors(Z_AXIS, this.tmpDir);
+            this.scene.add(obj);
+            this.worldStuck.push({ obj, life: 16 });
+            if (this.worldStuck.length > 48) this.scene.remove(this.worldStuck.shift()!.obj);
+          }
+          game.audio.thud(0.45);
+        }
+        this.deactivate(s);
+        continue;
+      }
+
       // Treffer
       let guard = 0;
       while (s.active && guard++ < 10) {
@@ -708,6 +735,7 @@ export class ProjectileManager {
     const player = game.player;
     for (const s of this.enemyShots) {
       if (!s.active) continue;
+      this.tmpV.copy(s.pos);
       s.pos.addScaledVector(s.vel, dt);
       s.life -= dt;
       if (s.life <= 0) {
@@ -719,6 +747,14 @@ export class ProjectileManager {
       if (s.pos.y < ground + 0.15) {
         game.effects.burst(s.pos, s.color, 8, 4, { up: 1, life: 0.3, size: 0.12 });
         game.effects.decals.add('scorch', s.pos.x, s.pos.z, 1.1, { color: 0x080406, opacity: 0.55, life: 4 });
+        s.active = false;
+        s.mesh.visible = false;
+        continue;
+      }
+      const block = game.world.blockShot(this.tmpV.x, this.tmpV.y, this.tmpV.z, s.pos.x, s.pos.y, s.pos.z, s.radius * 0.5);
+      if (block) {
+        this.tmpPoint.set(block.x, block.y, block.z);
+        game.effects.sparks(this.tmpPoint, block.nx, 0.6, block.nz, s.color, 6, 4, 0.9);
         s.active = false;
         s.mesh.visible = false;
         continue;
@@ -742,11 +778,21 @@ export class ProjectileManager {
   }
 
   update(dt: number, game: Game): void {
+    for (let i = this.worldStuck.length - 1; i >= 0; i--) {
+      const w = this.worldStuck[i];
+      w.life -= dt;
+      if (w.life <= 0) {
+        this.scene.remove(w.obj);
+        this.worldStuck.splice(i, 1);
+      }
+    }
     this.updateShots(dt, game);
     this.updateEnemyShots(dt, game);
   }
 
   clear(): void {
+    for (const w of this.worldStuck) this.scene.remove(w.obj);
+    this.worldStuck.length = 0;
     for (const s of this.shots) this.deactivate(s);
     for (const s of this.enemyShots) {
       s.active = false;

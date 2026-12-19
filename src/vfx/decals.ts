@@ -203,7 +203,7 @@ const MAX_DECALS = 90;
 export class Decals {
   private tex = makeTextures();
   private list: Decal[] = [];
-  private geo = new THREE.PlaneGeometry(1, 1, 14, 14).rotateX(-Math.PI / 2);
+  private geo = new THREE.PlaneGeometry(1, 1, 26, 26).rotateX(-Math.PI / 2);
   private ground = groundUniform();
   private cursor = 0;
   private up = new THREE.Vector3(0, 1, 0);
@@ -265,7 +265,7 @@ export class Decals {
     d.fadeIn = o.fadeIn ?? 0.03;
     d.spin = o.spin ?? 0;
     d.grow = o.grow ?? false;
-    d.mat.userData.lift.value = 0.04 + Math.random() * 0.025;
+    d.mat.userData.lift.value = 0.05 + Math.random() * 0.03;
     this.q.setFromAxisAngle(this.up, o.yaw ?? Math.random() * Math.PI * 2);
     d.mesh.quaternion.copy(this.q);
     d.mesh.position.set(x, heightAt(x, z), z);

@@ -34,7 +34,7 @@ void main() {
   }
   vec4 wp = modelMatrix * vec4(p, 1.0);
   // Bodenringe und Warnflächen folgen dem Gelände Punkt für Punkt
-  if (uHug > 0.5) wp.y = groundY(wp.xz) + 0.1;
+  if (uHug > 0.5) wp.y = groundY(wp.xz) + 0.12;
   gl_Position = projectionMatrix * viewMatrix * wp;
 }
 `;
@@ -152,7 +152,8 @@ export class Shapes {
 
   constructor(private scene: THREE.Scene) {
     this.geo = new THREE.PlaneGeometry(1, 1, 72, 3);
-    this.groundGeo = new THREE.PlaneGeometry(1, 1, 96, 10);
+    // fein genug, dass auch scharfe Geländekanten die Ringe nicht durchstoßen
+    this.groundGeo = new THREE.PlaneGeometry(1, 1, 160, 48);
     this.base = new THREE.ShaderMaterial({
       vertexShader: vertex,
       fragmentShader: fragment,
@@ -216,6 +217,10 @@ export class Shapes {
     s.u.uLift.value = 0;
     s.u.uHug.value = 0;
     s.mesh.geometry = mode >= 2 ? this.groundGeo : this.geo;
+    // Warnflächen müssen lesbar bleiben: Gras und Bodenwellen dürfen sie nicht verdecken
+    const warn = mode === 3;
+    (s.mesh.material as THREE.ShaderMaterial).depthTest = !warn;
+    s.mesh.renderOrder = warn ? 7 : 5;
     (s.u.uColor.value as THREE.Color).copy(this.color.setHex(o.color));
     return s;
   }

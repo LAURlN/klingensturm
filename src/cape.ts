@@ -108,6 +108,8 @@ export class Cape {
   private inv = new THREE.Matrix4();
   private v = new THREE.Vector3();
   private lastH = STEP;
+  private origin = new THREE.Vector2();
+  private yaw = 0;
   private time = 0;
   private started = false;
 
@@ -218,6 +220,8 @@ export class Cape {
     for (let i = 0; i < COUNT; i++) this.v.fromArray(this.rest, i * 3).applyMatrix4(anchor).toArray(this.cur, i * 3);
     this.prev.set(this.cur);
     this.pinTargets(anchor, this.pinTo);
+    this.origin.set(anchor.elements[12], anchor.elements[14]);
+    this.yaw = Math.atan2(anchor.elements[8], anchor.elements[10]);
     this.started = true;
     this.upload();
   }
@@ -244,21 +248,7 @@ export class Cape {
     const gust = Math.min(1.4, s.speed / 7);
     const cur = this.cur;
     const prev = this.prev;
-    // Trägheit nur beim Vorwärtslaufen: rückwärts und seitwärts wandert der Stoff mit,
-    // sonst läuft die Figur in ihren eigenen Umhang und er schlägt über den Kopf
-    const mid = ((COLS - 1) / 2) * 3;
-    const mx = this.pinTo[mid] - this.pinFrom[mid];
-    const mz = this.pinTo[mid + 2] - this.pinFrom[mid + 2];
-    const forward = Math.max(0, mx * s.faceX + mz * s.faceZ);
-    const side = mx * s.faceZ - mz * s.faceX;
-    const carryX = mx - s.faceX * forward - s.faceZ * side * 0.3;
-    const carryZ = mz - s.faceZ * forward + s.faceX * side * 0.3;
-    for (let i = COLS; i < COUNT; i++) {
-      cur[i * 3] += carryX;
-      cur[i * 3 + 2] += carryZ;
-      prev[i * 3] += carryX;
-      prev[i * 3 + 2] += carryZ;
-    }
+    this.follow(anchor, s);
 
     for (let step = 1; step <= n; step++) {
       this.time += h;
@@ -286,8 +276,53 @@ export class Cape {
       for (let it = 0; it < 3; it++) this.solve();
       this.leash();
       this.collide(anchor, s);
+      this.hangBelow();
     }
     this.upload();
+  }
+
+  /**
+   * Nimmt den Stoff mit der Figur mit: Drehungen fast ganz (sonst schleudert er beim
+   * Zielen und Werfen hoch), Vorwärtsbewegung gar nicht (er weht nach), rückwärts und
+   * seitwärts mit (sonst läuft die Figur in ihren eigenen Umhang).
+   */
+  private follow(anchor: THREE.Matrix4, s: CapeState): void {
+    const e = anchor.elements;
+    const yaw = Math.atan2(e[8], e[10]);
+    let turn = yaw - this.yaw;
+    turn = Math.atan2(Math.sin(turn), Math.cos(turn)) * 0.9;
+    const ox = this.origin.x;
+    const oz = this.origin.y;
+    const mx = e[12] - ox;
+    const mz = e[14] - oz;
+    this.yaw = yaw;
+    this.origin.set(e[12], e[14]);
+
+    const forward = Math.max(0, mx * s.faceX + mz * s.faceZ);
+    const side = mx * s.faceZ - mz * s.faceX;
+    const carryX = mx - s.faceX * forward - s.faceZ * side * 0.3;
+    const carryZ = mz - s.faceZ * forward + s.faceX * side * 0.3;
+    const cos = Math.cos(turn);
+    const sin = Math.sin(turn);
+    for (const p of [this.cur, this.prev]) {
+      for (let i = COLS; i < COUNT; i++) {
+        const k = i * 3;
+        const x = p[k] - ox;
+        const z = p[k + 2] - oz;
+        p[k] = ox + x * cos + z * sin + carryX;
+        p[k + 2] = oz - x * sin + z * cos + carryZ;
+      }
+    }
+  }
+
+  /** Ein Umhang hängt: nichts steigt über die eigene Schulter. */
+  private hangBelow(): void {
+    const p = this.cur;
+    for (let i = COLS; i < COUNT; i++) {
+      const k = i * 3 + 1;
+      const top = p[(i % COLS) * 3 + 1] + 0.03;
+      if (p[k] > top) p[k] = this.prev[k] = top;
+    }
   }
 
   private solve(): void {

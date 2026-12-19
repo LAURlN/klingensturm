@@ -1218,8 +1218,8 @@ export class Player {
         a.hitSet.clear();
         this.meleeHit(game, r, -2, (m.heavyMult * s) / (a.kind === 'chainwhirl' ? 1.6 : 1), (a.kind === 'whirl' ? 13 : 22) * kb, true, { kind: 'slash', swipe: 1, launch: 6, power: 1.3, set: a.hitSet });
         const dir = idx % 2 === 0 ? 1 : -1;
-        shapes.arc(chest, this.attackYaw, -Math.PI * dir, Math.PI * dir, r * 0.3, r * 1.05, { color: def.color, dur: 0.42, boost: 2.10, follow: P, offsetY: 1.1 });
-        shapes.arc(chest, this.attackYaw, -Math.PI * dir + 0.5, Math.PI * dir + 0.5, r * 0.78, r * 1.08, { color: 0xffffff, dur: 0.3, boost: 1.82, follow: P, offsetY: 0.95, alpha: 0.85 });
+        shapes.arc(chest, this.attackYaw, -Math.PI * dir, Math.PI * dir, r * 0.58, r * 1.05, { color: def.color, dur: 0.36, boost: 1.25, alpha: 0.7, follow: P, offsetY: 1.1 });
+        shapes.arc(chest, this.attackYaw, -Math.PI * dir + 0.5, Math.PI * dir + 0.5, r * 0.78, r * 1.08, { color: 0xffffff, dur: 0.22, boost: 0.95, follow: P, offsetY: 0.95, alpha: 0.5 });
         game.effects.ring(ground, def.color, 0.6, r * 1.15, 0.5, 0.8, true);
         game.effects.dust(P, 16, r * 0.45, 0x9a8670, 1.4);
         game.effects.sparks(chest, 0, 0.2, 0, def.color, 30, 12, 1);
@@ -1232,7 +1232,7 @@ export class Player {
       case 'reap': {
         const r = range * 1.8 * s;
         this.meleeHit(game, r, -2, m.heavyMult * s, 4, true, { kind: 'slash', swipe: -1, pull: 13, power: 1.3 });
-        shapes.arc(chest, this.attackYaw, Math.PI, -Math.PI, r * 0.45, r * 1.05, { color: def.color, dur: 0.5, boost: 2.10, follow: P, offsetY: 1 });
+        shapes.arc(chest, this.attackYaw, Math.PI, -Math.PI, r * 0.45, r * 1.05, { color: def.color, dur: 0.45, boost: 1.35, alpha: 0.85, follow: P, offsetY: 1 });
         game.effects.ring(ground, def.color, r * 1.25, 0.4, 0.6, 1, true);
         game.effects.embers(ground, def.color, 34, r * 0.8, 3);
         game.effects.decals.add('rune', P.x, P.z, r * 1.6, { color: def.color, glow: true, boost: 1.60, opacity: 0.8, life: 1.2, spin: -4 });

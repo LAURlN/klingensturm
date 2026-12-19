@@ -225,7 +225,7 @@ export class Effects {
         life: 0.16 + Math.random() * 0.3,
         size: 0.09 + Math.random() * 0.09,
         color,
-        boost: 3.4,
+        boost: 2.4,
         gravity: 11,
         drag: 3.5,
         type: PType.spark,
@@ -324,7 +324,8 @@ export class Effects {
   impact(p: THREE.Vector3, dx: number, dz: number, color: number, power: number, kind: HitKind, swipe = 1, lead = true): void {
     const { x, y, z } = p;
     // Bei Flächentreffern bekommt nur der erste Gegner den vollen Blitz – sonst addiert sich alles zu Weiß
-    const flash = lead ? 1 : 0.55;
+    const flash = lead ? 1 : 0.4;
+    const many = lead ? 1 : 0.4; // Funkenmenge
     this.glow(x, y, z, 0xffffff, 0.3 * power * flash, 0.05, 1.5, 1.2);
     this.glow(x, y, z, color, 0.8 * power * flash, 0.1, 0.8, 1.3, 0.35);
     this.add.emit({ x, y, z, life: 0.08, size: 1.25 * power * flash, grow: 1.3, color: 0xfff0d0, boost: 1.35, type: PType.star, rot: Math.random() * TAU });
@@ -333,7 +334,7 @@ export class Effects {
       const tx = -dz * swipe;
       const tz = dx * swipe;
       const tilt = rnd(0.7);
-      for (let i = 0; i < 2; i++) {
+      for (let i = 0; i < (lead ? 2 : 1); i++) {
         this.add.emit({
           x,
           y,
@@ -350,19 +351,19 @@ export class Effects {
           stretch: 0.14,
         });
       }
-      this.sparks(p, dx * 0.5 + tx * 0.8, 0.35, dz * 0.5 + tz * 0.8, color, Math.round(5 + 6 * power), 8 + 4 * power, 0.35);
-      this.sparks(p, dx, 0.3, dz, 0xfff0d0, Math.round(3 + 4 * power), 9 + 6 * power, 0.45);
+      this.sparks(p, dx * 0.5 + tx * 0.8, 0.35, dz * 0.5 + tz * 0.8, color, Math.round((5 + 6 * power) * many), 8 + 4 * power, 0.35);
+      this.sparks(p, dx, 0.3, dz, 0xfff0d0, Math.round((3 + 4 * power) * many), 9 + 6 * power, 0.45);
     } else if (kind === 'blunt') {
       if (lead) this.add.emit({ x, y, z, life: 0.16, size: 0.4 * power, grow: 4, color: 0xffd9a0, boost: 1.1, alpha: 0.8, type: PType.ring });
-      this.sparks(p, dx * 0.8, 0.4, dz * 0.8, 0xffd9a0, Math.round(8 + 8 * power), 10 + 5 * power, 0.8);
+      this.sparks(p, dx * 0.8, 0.4, dz * 0.8, 0xffd9a0, Math.round((8 + 8 * power) * many), 10 + 5 * power, 0.8);
     } else if (kind === 'pierce') {
       for (let i = 0; i < 2; i++) {
         this.add.emit({ x, y, z, vx: dx * 26, vz: dz * 26, drag: 18, life: 0.13, size: 0.24, color: i ? 0xffffff : color, boost: 3, type: PType.spark, stretch: 0.12 });
       }
-      this.sparks(p, dx, 0.2, dz, color, Math.round(6 + 6 * power), 11 + 5 * power, 0.3);
+      this.sparks(p, dx, 0.2, dz, color, Math.round((6 + 6 * power) * many), 11 + 5 * power, 0.3);
     } else {
       if (lead) this.add.emit({ x, y, z, life: 0.18, size: 0.3, grow: 4, color, boost: 1.3, alpha: 0.85, type: PType.ring });
-      this.sparks(p, dx * 0.5, 0.5, dz * 0.5, color, Math.round(7 + 6 * power), 8 + 3 * power, 0.9);
+      this.sparks(p, dx * 0.5, 0.5, dz * 0.5, color, Math.round((7 + 6 * power) * many), 8 + 3 * power, 0.9);
     }
     if (lead && power > 0.9) this.flashLight(p, color, 9 * power, 7, 0.12);
   }
